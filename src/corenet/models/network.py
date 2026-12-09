@@ -197,6 +197,18 @@ class CoReNet(nn.Module):
         # per hypothesis: node -> (parent node, its child slots holding the node) when every candidate of the
         # node sits in exactly one of those slots (the dphi to the parent is then defined); topology only
         self.parent_dphi = {h: self._parent_dphi(h) for h in spec.hypotheses}
+        # the index columns of the candidate tables, on the model's device (non-persistent: not in the state dict)
+        self._pairing: dict[tuple[str, str, int], str] = {}
+        for h, T in self.tables.items():
+            for node, nt in T.nodes.items():
+                if nt.child_index is None:
+                    continue
+                for j in range(nt.child_index.shape[1]):
+                    name = f"pairing_index_{len(self._pairing)}"
+                    self.register_buffer(
+                        name, nt.child_index[:, j].contiguous(), persistent=False
+                    )
+                    self._pairing[h, node, j] = name
 
         # ---- embeddings
         self.dA = len(spec.event)
@@ -402,6 +414,11 @@ class CoReNet(nn.Module):
         nodes = [n for n in T.nodes if n not in self.leaves]
         return sorted(nodes, key=dep)
 
+    def _pairing_index(self, h, node, j):
+        """(P,) long on the model's device: for every candidate of ``node`` in hypothesis ``h``, the index of
+        the candidate of its ``j``-th child in that child's table."""
+        return getattr(self, self._pairing[h, node, j])
+
     def _parent_dphi(self, h):
         """node -> (parent, [child slot j, ...]) for the non-top composite nodes of ``h`` whose candidates
         each sit in exactly one slot of one parent node (all slots of that parent together cover them once)."""
@@ -567,7 +584,7 @@ class CoReNet(nn.Module):
             nt = T.nodes[node]
             vecs, vecsP, pres = [], [], None
             for j, c in enumerate(nt.children):
-                idx = nt.child_index[:, j]
+                idx = self._pairing_index(h, node, j)
                 if c in self.leaves:
                     vecs.append(leaf_kin[c][:, :, idx])
                     vecsP.append(None)
@@ -594,7 +611,7 @@ class CoReNet(nn.Module):
             nt = T.nodes[node]
             cols, pres = [], []
             for j, c in enumerate(nt.children):
-                idx = nt.child_index[:, j]
+                idx = self._pairing_index(h, node, j)
                 f = (lf[c] if c in self.leaves else nf[c])[:, :, idx]  # (n,4,P)
                 dphi = calcDeltaPhi(nf[node], f)
                 f = torch.cat([f[:, 0:2], dphi, f[:, 3:4]], dim=1)
@@ -616,7 +633,7 @@ class CoReNet(nn.Module):
                     pnode, js = self.parent_dphi[h][node]
                     dphi = torch.empty_like(f[:, 2:3])
                     for j in js:
-                        idx = T.nodes[pnode].child_index[:, j]
+                        idx = self._pairing_index(h, pnode, j)
                         dphi[:, :, idx] = calcDeltaPhi(nf[pnode], f[:, :, idx])
                     f = torch.cat([f[:, 0:2], dphi, f[:, 3:4]], dim=1)
             embed_in[node] = finite(f)
@@ -785,7 +802,7 @@ class CoReNet(nn.Module):
                         cols[j], cols0[j] = x[:, :, :, i], x0[:, :, :, i]
                 for j, c in enumerate(nt.children):
                     if c not in self.leaves:
-                        idx = nt.child_index[:, j]
+                        idx = self._pairing_index(h, node, j)
                         cols[j], cols0[j] = pixels[c][:, :, idx], pixels0[c][:, :, idx]
                 x = torch.stack(cols, dim=3).reshape(n, self.d, nt.n * k)
                 x0 = torch.stack(cols0, dim=3).reshape(n, self.d, nt.n * k)
