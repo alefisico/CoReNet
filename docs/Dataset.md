@@ -91,6 +91,37 @@ A collection named `x` is read from `INPUTS/x`, matched case-insensitively, or f
 * **Event identifier.** `EVENT/event` is copied to the prediction files and is the input of the
   `squares(event) % n_folds` rule.
 
+## Another data loader
+
+To feed the network from your own data loader instead of an HDF5 file, select the jets with the same
+candidate lines through `corenet.data.select_roles`:
+
+```python
+from corenet import load_config
+from corenet.data import select_roles
+
+spec = load_config("examples/hh4b/hh4b.yaml")
+inputs, selected = select_roles(spec, {"jets": columns}, {"jets": present})
+inputs["event"] = event  # (N, len(spec.event)): nSelJets, HT, ...
+```
+
+* `columns`: one tensor of shape `[N, slots]` per column of the collection that the event description
+  reads, `spec.columns_to_read("jets")`: the `features`, the columns of the candidate lines (`btag`,
+  `order` and `rank` columns) and `pt`. A column read only for a candidate line is never an input of the
+  network.
+* `present`: boolean `[N, slots]`, `True` for a real jet (optional: every slot real). Each candidate line
+  needs at least `n` slots.
+* `rest_order="selector"`: as `--rest-order selector`.
+* All tensors on the same device; the selection runs there and keeps fixed shapes, so it can run inside
+  a captured CUDA graph.
+
+| returned | shape | content |
+|---|---|---|
+| `inputs[<role>]` | `[N, features (+1 with rank) + 1, n]`, float32 | the tensor the network takes for that role, as from an HDF5 file |
+| `selected[<role>]` | `[N, n]`, int64 | the slot each jet was taken from, -1 for a missing jet |
+
+Single objects (lepton, missing momentum) and the event quantities are passed as described above.
+
 ## Example
 
 The example files `examples/data/hh4b_small.h5`, `examples/data/bbww_small.h5` and
