@@ -1015,6 +1015,22 @@ class CoReNet(nn.Module):
             if isinstance(m, GhostBatchNorm1d):
                 m.setGhostBatches(nGhostBatches)
 
+    # ------------------------------------------------------------------ for downstream code
+    def view_names(self, hypothesis: str) -> list[str]:
+        """Names of the candidates of ``hypothesis`` in the column order of ``forward(...)["views"][hypothesis]``:
+        the slots of every child joined, children separated by ``|`` (HH -> 4b: ``01|23``, ``02|13``, ``03|12``).
+        A hypothesis with a single candidate has one name and no ``views`` output."""
+        return [
+            "|".join("".join(str(slot) for _, slot in child) for child in view)
+            for view in self.tables[hypothesis].views
+        ]
+
+    def head_parameters(self) -> list[nn.Parameter]:
+        """The parameters of the output layers (head_reduce, head_main, aux_heads): those that stay trainable
+        after the freeze epoch with the default ``finetune_layers``."""
+        heads = [self.head_reduce, self.head_main, self.aux_heads]
+        return [p for m in heads if m is not None for p in m.parameters()]
+
     @torch.no_grad()
     def predict_proba(self, inputs) -> torch.Tensor:
         """Predict class probabilities for the input events.

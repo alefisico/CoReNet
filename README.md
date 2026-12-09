@@ -242,6 +242,9 @@ and `event` (N, 2); for HH → bb̄WW `b` (N, 5, 2), `q` (N, 5, 2), `lepton` (N,
 | `views_<hypothesis>` | (N, V) | probability of every pairing of a hypothesis with several pairings |
 | `head_<output>` | (N,) | the extra binary score of every output after the first |
 
+In Python, `CoReNet.view_names("HH")` gives the pairing of every column of `views_HH` (`01|23`, ...) and
+`CoReNet.head_parameters()` the parameters of the output layers (those `--finetune-layers` trains by default).
+
 ```python
 import onnxruntime as ort
 from corenet import load_config
