@@ -338,6 +338,16 @@ class CoReNet(nn.Module):
                     device=device,
                 )
         self.edge_nodes = {**self.attention_nodes, **self.merge_nodes}
+        # ``context``: for every first-level candidate, the context objects that are its own constituents (it
+        # must not attend to them); fixed by the decay structure and the configured slot counts
+        self._context_same_buffer: dict[str, str] = {}
+        for h, hs in spec.hypotheses.items():
+            if hs.context:
+                name = f"context_same_{len(self._context_same_buffer)}"
+                self.register_buffer(
+                    name, self._context_same(h, hs.context), persistent=False
+                )
+                self._context_same_buffer[h] = name
 
         # ---- relations
         self.relation_embed = nn.ModuleDict()
@@ -413,6 +423,32 @@ class CoReNet(nn.Module):
 
         nodes = [n for n in T.nodes if n not in self.leaves]
         return sorted(nodes, key=dep)
+
+    def _context_leaves(self, h, crole):
+        """The leaves of hypothesis ``h`` that are context objects besides the context role ``crole``."""
+        T = self.tables[h]
+        return [
+            c
+            for c in self.leaf_order
+            if c != crole and any(c in T.nodes[n].children for n in self.levels[h])
+        ]
+
+    def _context_same(self, h, crole):
+        """(1, P, S) bool: candidate p of the first-level node of ``h`` sits on context object s."""
+        T = self.tables[h]
+        first = self.levels[h][0]
+        roles = self._context_leaves(h, crole)
+        offset, pos = {}, 0
+        for r in roles:
+            offset[r] = pos
+            pos += self.leaves[r].n
+        S = pos + self.leaves[crole].n
+        same = torch.zeros(1, T.nodes[first].n, S, dtype=torch.bool)
+        for p, cand in enumerate(T.nodes[first].candidates):
+            for role, slot in cand:
+                if role in offset:
+                    same[0, p, offset[role] + slot] = True
+        return same
 
     def _pairing_index(self, h, node, j):
         """(P,) long on the model's device: for every candidate of ``node`` in hypothesis ``h``, the index of
@@ -675,11 +711,7 @@ class CoReNet(nn.Module):
         caller may put a 0/1 quality flag there instead. The mask (flag == -1) is unchanged."""
         first = self.levels[h][0]
         # every leaf of the hypothesis (jet roles and single-object collections such as lepton / MET), flag 2
-        leaf_roles = [
-            c
-            for c in self.leaf_order
-            if c != crole and any(c in T.nodes[n].children for n in self.levels[h])
-        ]
+        leaf_roles = self._context_leaves(h, crole)
         parts, flags = [], []
         for r in leaf_roles:
             parts.append(leaf_kin[r])
@@ -701,17 +733,7 @@ class CoReNet(nn.Module):
         P = d.shape[2]
         mask_do = mask.unsqueeze(1).repeat(1, P, 1)
         # a candidate must not attend to its own constituents
-        same = torch.zeros(1, P, S, dtype=torch.bool, device=o.device)
-        offset = {}
-        pos = 0
-        for r in leaf_roles:
-            offset[r] = pos
-            pos += leaf_kin[r].shape[2]
-        for p, cand in enumerate(T.nodes[first].candidates):
-            for role, slot in cand:
-                if role in offset:
-                    same[0, p, offset[role] + slot] = True
-        mask_do = mask_do | same
+        mask_do = mask_do | getattr(self, self._context_same_buffer[h])
         o_pt = torch.log(1 + o[:, 0:1])
         o_m = torch.log(1 + o[:, 3:4])
         of = torch.cat([o_pt, o[:, 1:3], o_m, o[:, 4:]], dim=1)
