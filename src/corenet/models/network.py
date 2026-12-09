@@ -194,6 +194,9 @@ class CoReNet(nn.Module):
         for T in self.tables.values():
             self.canonical.update({n: n for n in T.nodes})
             self.canonical.update(T.aliases)
+        # per hypothesis: node -> (parent node, its child slots holding the node) when every candidate of the
+        # node sits in exactly one of those slots (the dphi to the parent is then defined); topology only
+        self.parent_dphi = {h: self._parent_dphi(h) for h in spec.hypotheses}
 
         # ---- embeddings
         self.dA = len(spec.event)
@@ -399,6 +402,29 @@ class CoReNet(nn.Module):
         nodes = [n for n in T.nodes if n not in self.leaves]
         return sorted(nodes, key=dep)
 
+    def _parent_dphi(self, h):
+        """node -> (parent, [child slot j, ...]) for the non-top composite nodes of ``h`` whose candidates
+        each sit in exactly one slot of one parent node (all slots of that parent together cover them once)."""
+        T = self.tables[h]
+        parent_of = {}
+        for node in self.levels[h]:
+            for j, c in enumerate(T.nodes[node].children):
+                if c not in self.leaves:
+                    parent_of.setdefault(c, []).append((node, j))
+        out = {}
+        for node in self.levels[h]:
+            parents = parent_of.get(node, [])
+            pnodes = {pn for pn, _ in parents}
+            if node in self.tops or len(pnodes) != 1:
+                continue
+            pnode = next(iter(pnodes))
+            js = [j for _, j in parents]
+            allidx = torch.cat([T.nodes[pnode].child_index[:, j] for j in js])
+            P = T.nodes[node].n
+            if allidx.numel() == P and allidx.unique().numel() == P:
+                out[node] = (pnode, js)
+        return out
+
     def _extras(self, role):
         # the collection's features (+ rank of a role declared with it)
         feats = self.spec.features_of(role)
@@ -561,14 +587,6 @@ class CoReNet(nn.Module):
         # log features
         lf = {c: log_kinematics(k) for c, k in leaf_kin.items()}
         nf = {node: log_kinematics(kin[node]) for node in self.levels[h]}
-        # unique-parent map: node -> (parent, slot) if every candidate sits in exactly one parent slot
-        parent_of = {}
-        for node in self.levels[h]:
-            nt = T.nodes[node]
-            for j, c in enumerate(nt.children):
-                if c in self.leaves:
-                    continue
-                parent_of.setdefault(c, []).append((node, j))
         # per-slot child features of every composite node, one (n,F_j,P) tensor per child (children may
         # have different widths: a lepton carries isE/isM, MET nothing), and each node's own embedding input
         slot_feats, slot_present, embed_in = {}, {}, {}
@@ -593,20 +611,13 @@ class CoReNet(nn.Module):
                 f = torch.cat((f[:, :2], f[:, 3:]), 1)  # no phi
             else:
                 # dphi to the parent when every candidate sits in exactly one slot of one parent node
-                # (all slots of that parent together cover the candidates once); otherwise keep phi
-                parents = parent_of.get(node, [])
-                P = f.shape[2]
-                pnodes = {pn for pn, _ in parents}
-                dphi = None
-                if len(pnodes) == 1:
-                    pnode = next(iter(pnodes))
-                    cols = [T.nodes[pnode].child_index[:, j] for pn, j in parents]
-                    allidx = torch.cat(cols)
-                    if allidx.numel() == P and allidx.unique().numel() == P:
-                        dphi = torch.empty_like(f[:, 2:3])
-                        for idx in cols:
-                            dphi[:, :, idx] = calcDeltaPhi(nf[pnode], f[:, :, idx])
-                if dphi is not None:
+                # (all slots of that parent together cover the candidates once, ``parent_dphi``); else keep phi
+                if node in self.parent_dphi[h]:
+                    pnode, js = self.parent_dphi[h][node]
+                    dphi = torch.empty_like(f[:, 2:3])
+                    for j in js:
+                        idx = T.nodes[pnode].child_index[:, j]
+                        dphi[:, :, idx] = calcDeltaPhi(nf[pnode], f[:, :, idx])
                     f = torch.cat([f[:, 0:2], dphi, f[:, 3:4]], dim=1)
             embed_in[node] = finite(f)
         first = self.levels[h][0]
