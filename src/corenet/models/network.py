@@ -529,7 +529,10 @@ class CoReNet(nn.Module):
                     kin[:, i] = x[:, c]
             feats = self.spec.features_of(r)
             extras = [feats.index(f) for f in self._extras(r)]
-            leaf_extra[r] = x[:, extras, :] if extras else None
+            # slices, not a list index: a list index is copied from the host at every call
+            leaf_extra[r] = (
+                torch.cat([x[:, i : i + 1] for i in extras], 1) if extras else None
+            )
             leaf_present[r] = x[:, -1, :] != -1  # presence flag is the last channel
             # the raw flag channel, fed to the context objects as given: the loader writes +1/-1 there (so
             # this equals where(present, 1, -1)); an external caller may put a 0/1 quality flag in it (-1 =

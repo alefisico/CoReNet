@@ -387,7 +387,8 @@ class MinimalAttention(nn.Module):
             bs, self.h, 1, qsl, vsl
         )  # extra dim for broadcasting over features
         if mask is not None:
-            score = score.masked_fill(mask, self.negativeInfinity)
+            # a Python number: no read-back of a tensor value
+            score = score.masked_fill(mask, -1e9)
 
         v_weights = F.softmax(
             score, dim=4
