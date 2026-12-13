@@ -23,6 +23,7 @@ import h5py
 import numpy as np
 import pytest
 import yaml
+from helpers import train_hh4b
 from synthetic import write_synthetic
 
 from corenet import evaluate, train
@@ -354,34 +355,6 @@ def test_early_stopping() -> None:
             raise AssertionError("expected an error without --exclude-folds")
 
 
-def _train(data: Path, out_dir: Path, *extra: str, epochs: int = 2) -> dict:
-    """corenet-train on the synthetic hh4b file (fold 0 held out, fold 1 validation, freeze at epoch 1)."""
-    train.main(
-        [
-            "--config",
-            str(HH4B),
-            "--input",
-            str(data),
-            "--output-dir",
-            str(out_dir),
-            "--fold",
-            "0",
-            "--exclude-folds",
-            "1",
-            "--epochs",
-            str(epochs),
-            "--batch-size-init",
-            "128",
-            "--freeze-epoch",
-            "1",
-            "--device",
-            "cpu",
-            *extra,
-        ]
-    )
-    return json.loads((out_dir / "history_fold0.json").read_text())
-
-
 def _metadata(out_dir: Path, fold: int = 0) -> dict:
     import torch
 
@@ -395,8 +368,8 @@ def test_finetune_layers() -> None:
     with tempfile.TemporaryDirectory(prefix="corenet_ft_") as tmp:
         tmp = Path(tmp)
         data = write_synthetic(tmp / "hh4b_all.h5", "hh4b")
-        default = _train(data, tmp / "default")
-        explicit = _train(
+        default = train_hh4b(data, tmp / "default")
+        explicit = train_hh4b(
             data, tmp / "explicit", "--finetune-layers", *train.HEAD_PREFIXES
         )
         assert default["history"] == explicit["history"]
@@ -418,7 +391,7 @@ def test_finetune_layers() -> None:
         assert meta["finetune_layers"] == list(train.HEAD_PREFIXES)
         assert meta["finetune_lr"] is None and meta["finetune_batch_size"] is None
         # `none`: nothing is frozen, every trainable parameter of a fresh model stays trainable
-        none = _train(data, tmp / "none", "--finetune-layers", "none")
+        none = train_hh4b(data, tmp / "none", "--finetune-layers", "none")
         assert none["recipe"]["finetune_layers"] == []
         assert none["finetune_trainable_parameters"] == n_all
         assert _metadata(tmp / "none")["finetune_trainable_parameters"] == n_all
@@ -427,7 +400,7 @@ def test_finetune_layers() -> None:
         )  # identical before the freeze
         assert none["history"][1]["train_loss"] != default["history"][1]["train_loss"]
         with pytest.raises(ConfigError, match="'none' cannot be combined"):
-            _train(data, tmp / "bad", "--finetune-layers", "none", "head_main.")
+            train_hh4b(data, tmp / "bad", "--finetune-layers", "none", "head_main.")
 
 
 def test_finetune_lr_and_batch_size() -> None:
@@ -435,7 +408,7 @@ def test_finetune_lr_and_batch_size() -> None:
     with tempfile.TemporaryDirectory(prefix="corenet_ft_") as tmp:
         tmp = Path(tmp)
         data = write_synthetic(tmp / "hh4b_all.h5", "hh4b")
-        h = _train(
+        h = train_hh4b(
             data,
             tmp / "m",
             "--finetune-lr",
@@ -493,7 +466,7 @@ def test_finetune_batch_size_divisor() -> None:
     with tempfile.TemporaryDirectory(prefix="corenet_ft_") as tmp:
         tmp = Path(tmp)
         data = write_synthetic(tmp / "hh4b_all.h5", "hh4b")
-        h = _train(data, tmp / "m", "--finetune-batch-size", "300")
+        h = train_hh4b(data, tmp / "m", "--finetune-batch-size", "300")
         e0, e1 = h["history"]
         assert e0["batch_size"] == 128 and e0["ghost_batches"] == 16
         assert e1["batch_size"] == 300 and e1["ghost_batches"] == 15
@@ -511,9 +484,11 @@ def test_finetune_layers_must_match() -> None:
             ConfigError,
             match=r"finetune_layers: \['nosuch\.'\] match no trainable parameter.*'head_main\.'.*'none' freezes nothing",
         ):
-            _train(data, tmp / "bad", "--finetune-layers", "nosuch.")
+            train_hh4b(data, tmp / "bad", "--finetune-layers", "nosuch.")
         assert not (tmp / "bad" / "history_fold0.json").exists()
-        h = _train(data, tmp / "mixed", "--finetune-layers", "head_main.", "nosuch.")
+        h = train_hh4b(
+            data, tmp / "mixed", "--finetune-layers", "head_main.", "nosuch."
+        )
         assert h["finetune_trainable_parameters"] == 18  # head_main of the 4b network
     model = CoReNet(load_config(HH4B), device="cpu")
     train.check_finetune_layers(model, train.HEAD_PREFIXES)
@@ -537,7 +512,7 @@ def test_early_stopping_needs_validation() -> None:
             SystemExit,
             match=r"--early-stop-patience 1 needs validation events, but --exclude-folds \[0\] leaves none",
         ):
-            _train(
+            train_hh4b(
                 data,
                 tmp / "empty",
                 "--exclude-folds",
@@ -546,7 +521,7 @@ def test_early_stopping_needs_validation() -> None:
                 "1",
                 epochs=1,
             )
-        h = _train(data, tmp / "empty_ok", "--exclude-folds", "0", epochs=1)
+        h = train_hh4b(data, tmp / "empty_ok", "--exclude-folds", "0", epochs=1)
         assert h["n_val"] == 0 and "val_loss" not in h["history"][0]
         one = tmp / "oneclass.h5"
         shutil.copy(data, one)
@@ -559,8 +534,8 @@ def test_early_stopping_needs_validation() -> None:
             SystemExit,
             match=r"epoch 0: no validation AUC, so --early-stop-patience cannot be applied: the validation folds \[1\] hold \{'rest': \d+, 'signal': 0\}",
         ):
-            _train(one, tmp / "oneclass", "--early-stop-patience", "1", epochs=1)
-        h = _train(one, tmp / "oneclass_ok", epochs=1)
+            train_hh4b(one, tmp / "oneclass", "--early-stop-patience", "1", epochs=1)
+        h = train_hh4b(one, tmp / "oneclass_ok", epochs=1)
         assert h["n_val"] > 0 and "val_auc" not in h["history"][0]
         assert np.isfinite(h["history"][0]["val_loss"])
 
@@ -574,7 +549,7 @@ def test_file_without_folds() -> None:
     with tempfile.TemporaryDirectory(prefix="corenet_nofold_") as tmp:
         tmp = Path(tmp)
         data = write_synthetic(tmp / "hh4b_all.h5", "hh4b")
-        _train(data, tmp / "m", epochs=1)
+        train_hh4b(data, tmp / "m", epochs=1)
         ckpt = tmp / "m" / "model_fold0.pkl"
         nofold = tmp / "nofold.h5"
         shutil.copy(data, nofold)
@@ -584,7 +559,7 @@ def test_file_without_folds() -> None:
             SystemExit,
             match="no EVENT/fold dataset; training needs the fold of every event: pass --n-folds K",
         ):
-            _train(nofold, tmp / "nofold_train", epochs=1)
+            train_hh4b(nofold, tmp / "nofold_train", epochs=1)
         assert not (tmp / "nofold_train").exists()
         with pytest.raises(
             SystemExit,

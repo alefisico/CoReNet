@@ -1,14 +1,14 @@
-# Reproducible environment for CoReNet, pinned the same way as the research repository (conda-forge builds of
-# PyTorch with their own CUDA/cuDNN, so the same binaries install on any linux-64 machine):
+# Reproducible environment for CoReNet (conda-forge builds of PyTorch with their own CUDA/cuDNN, so the same
+# binaries install on any linux-64 machine):
 #   pixi install             # CUDA build of PyTorch (any NVIDIA GPU supported by CUDA 12, Volta and newer)
 #   pixi run corenet-train --help
 # pixi.lock records the exact versions; commit it with the code.
 [workspace]
 name = "corenet"
-version = "1.0.0"
+version = "1.1.0"
 description = "CoReNet (Combinatorial Residual Network): a decay-chain-configurable neural network for event classification in collider physics"
 channels = ["conda-forge"]
-platforms = ["linux-64"]
+platforms = [{ name = "linux-64-cuda-12-0", subdir = "linux-64", cuda = "12.0" }]
 
 [dependencies]
 python = ">=3.13,<3.14"
@@ -21,13 +21,13 @@ matplotlib-base = "*"
 pytest = "*"
 onnx = "*"
 onnxruntime = "*"
+ruff = ">=0.17.6,<0.18"
 
 [pypi-dependencies]
 corenet = { path = ".", editable = true }
 
 [feature.gpu]
-platforms = ["linux-64"]
-system-requirements = { cuda = "12.0" }
+platforms = ["linux-64-cuda-12-0"]
 
 [feature.gpu.dependencies]
 pytorch-gpu = ">=2.12.1,<3"
@@ -39,3 +39,5 @@ gpu = { features = ["gpu"], solve-group = "gpu" }
 
 [tasks]
 test = "pytest tests"
+lint = "ruff format --check . && ruff check ."
+cli = "corenet-train --help && corenet-evaluate --help && corenet-export --help && corenet-validate --help && corenet-report --help"

@@ -135,24 +135,3 @@ def test_legacy_checkpoint_loads(tmp_path):
     _, spec_big, ck_big = load_checkpoint(big_ck)
     assert ck_big["format"] == 2 and spec_big.collections["jets"].features[-1] == "btag"
     assert H5Dataset(data, spec_big).inputs["b"].shape == (300, 6, 4)
-
-
-@pytest.mark.parametrize("run", ["runs/repro_quickstart", "runs/repro_hh4b_full"])
-def test_shipped_legacy_runs(run):
-    """Checkpoints trained in this repository before the format marker: they load and evaluate."""
-    path, data = repo / run / "model_fold0.pkl", repo / "examples/data/hh4b_small.h5"
-    if not (path.exists() and data.exists()):
-        pytest.skip(f"{path} or {data} not found")
-    model, spec, ck = load_checkpoint(path)
-    assert "format" not in ck and spec.collections["jets"].features == [
-        "pt",
-        "eta",
-        "phi",
-        "mass",
-    ]
-    ds = H5Dataset(
-        data, spec, rest_order=ck.get("metadata", {}).get("rest_order", "pt")
-    )
-    with torch.no_grad():
-        out = model({k: v[:256] for k, v in ds.inputs.items()})
-    assert out["logits"].shape == (256, 2) and torch.isfinite(out["logits"]).all()

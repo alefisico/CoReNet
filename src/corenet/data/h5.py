@@ -6,6 +6,7 @@ One loader serves every topology: it reads the collections named in the configur
 ``CoReNet.forward`` expects,
 
     inputs[role]      (N, len(collection.features) + 1, n)  features in the collection's order,
+                                                            (then ``rank`` for a role declared with it,)
                                                             presence flag (+1 / -1) as the LAST channel,
                                                             padded slots = -1 everywhere
     inputs["event"]   (N, len(spec.event))                  event scalars in the configured order
@@ -25,7 +26,8 @@ A collection's ``features`` are exactly the channels of its tensors. A selector 
 needs (its column and ``pt``) from the file on its own, whether or not it is a feature; such a column
 is used for the selection only (``columns_to_read``). A column listed under ``features`` is always a
 network input, ``btag`` included. Columns are read at the file's dtype and sorted at that precision;
-they are cast to float32 only when the input tensors are built.
+they are cast to float32 only when the input tensors are built. The role lines are applied by
+``corenet.data.roles.select_roles``, which works on torch tensors from any loader.
 
     ds = H5Dataset("examples/data/bbww_small.h5", load_config("examples/bbww/bbww.yaml"))
     out = model(ds.inputs)
@@ -38,6 +40,17 @@ Selectors, applied to the collection's present members in configuration order:
     rest n              up to n of the members no earlier role consumed; ``rest_order`` decides their order:
                         "pt" (default) or "selector", which continues the ordering of the preceding role on
                         the same collection.
+
+An explicit selector line may end with ``order <column>`` and / or ``rank <column>`` (in this sequence).
+Neither changes which members are selected:
+
+    order <column>      the n selected members fill the slots by decreasing <column> (ties: in selection
+                        order, absent slots last) instead of in selection order
+    rank <column>       one more channel after the collection's features: the position of the member when the
+                        n selected members are ranked by <column>, in the direction of the selection (highest
+                        first; lowest first with ``lowest``; ties: highest pT, then file order), divided by n - 1, so
+                        0 .. 1 (0 for n = 1); -1 in an absent slot. With ``order`` it moves with the member.
+                        With the selection's own column it is the position in the selection.
 
 ``nSelJets`` and ``HT`` are always computed from the first collection with ``max > 1`` (number of
 present members and scalar sum of their pT); every other event scalar is read from ``EVENT/<name>``.
@@ -53,8 +66,9 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from ..models.config import REST, Collection, NetworkSpec, RoleSpec
+from ..models.config import Collection, NetworkSpec
 from .folds import FOLD_SEED, fold_of, fold_rule
+from .roles import REST_ORDERS, _stack, select_roles
 
 # collection name (lower case) -> group names accepted in INPUTS, in order of preference
 GROUP_ALIASES = {
@@ -64,16 +78,15 @@ GROUP_ALIASES = {
     "met": ("Met", "MET"),
 }
 COMPUTED_EVENT = ("nSelJets", "HT")
-LABEL_KEYS = (
-    "EVENT/label",
-    "CLASSIFICATIONS/EVENT/signal",
-)  # first one present is used
+# first one present is used
+LABEL_KEYS = ("EVENT/label", "CLASSIFICATIONS/EVENT/signal")
 WEIGHT_KEY, FOLD_KEY, EVENT_KEY = "EVENT/weight", "EVENT/fold", "EVENT/event"
+# H5Dataset.fold_rule; "none": the file has no EVENT/fold and no n_folds was given
 FOLD_RULE_EVENT, FOLD_RULE_COLUMN, FOLD_RULE_NONE = (
     "squares(event) % n_folds",
     "EVENT/fold",
     "none",
-)  # H5Dataset.fold_rule; "none": the file has no EVENT/fold and no n_folds was given
+)
 NO_FOLD = -1  # the fold of every event of a file loaded without folds
 FLAG_GROUP = "EVENT"  # flag columns of masked_classes: EVENT/<name>
 
@@ -166,7 +179,7 @@ def masked_label_problems(
     return problems
 
 
-def check_masked_classes(
+def masked_classes_file_problems(
     f: h5py.File, spec: NetworkSpec, masked_classes: dict
 ) -> list[str]:
     """Problems of a file for ``masked_classes`` (empty list: none): every flag column exists and is
@@ -226,27 +239,6 @@ def _read_collection(
     return feats, present
 
 
-def _selector_keys(
-    role: RoleSpec, feats: dict[str, np.ndarray]
-) -> tuple[np.ndarray, ...]:
-    """Sort keys (smaller = preferred) of an explicit selector: the column, negated unless ``lowest``, then
-    -pt as the tie breaker. A lexicographic sort, so the column's scale does not matter."""
-    col = feats[role.selector]
-    return (col if role.ascending else -col, -feats["pt"])
-
-
-def _take(
-    keys: tuple[np.ndarray, ...], avail: np.ndarray, n: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """(indices, valid) of the n preferred available members: (N, n) each. Available members first, then
-    by ``keys`` in order (the first key dominates), remaining ties in file order (stable)."""
-    order = np.lexsort((*reversed(keys), ~avail), axis=1)[
-        :, :n
-    ]  # lexsort: the last key is the primary one
-    rows = np.arange(len(avail))[:, None]
-    return order, avail[rows, order]
-
-
 class H5Dataset(Dataset):
     def __init__(
         self,
@@ -263,38 +255,30 @@ class H5Dataset(Dataset):
         ``flags``: boolean event columns ``EVENT/<name>`` read into ``self.flags`` (default: the flags of
         ``masked_classes``); ``masked_classes`` (flag -> class names): a flagged event of an excluded class
         raises ValueError."""
-        if rest_order not in ("pt", "selector"):
+        if rest_order not in REST_ORDERS:
             raise ValueError(
                 f"rest_order must be 'pt' or 'selector', got {rest_order!r}"
             )
         self.spec, self.path, self.rest_order = spec, Path(path), rest_order
-        self._taken: dict[
-            str, np.ndarray
-        ] = {}  # per collection: members already consumed by a role
-        self._last_keys: dict[
-            str, tuple[np.ndarray, ...]
-        ] = {}  # per collection: sort keys of the last explicit selector
-        self.selected: dict[
-            str, np.ndarray
-        ] = {}  # per role: (N, n) file slot of every role slot, -1 when padded
-        inputs: dict[str, torch.Tensor] = {}
+        # per role: (N, n) file slot of every role slot, -1 when padded
+        self.selected: dict[str, np.ndarray] = {}
 
         with h5py.File(path, "r") as f:
             collections = {
                 c.name: _read_collection(f, c, columns_to_read(spec, c))
                 for c in used_collections(spec)
             }
-            for role in spec.roles.values():
-                feats, present = collections[role.collection]
-                inputs[role.name] = self._role_tensor(
-                    role, spec.collections[role.collection], feats, present
-                )
+            columns = {
+                c: {k: torch.from_numpy(v) for k, v in feats.items()}
+                for c, (feats, _) in collections.items()
+            }
+            present = {c: torch.from_numpy(p) for c, (_, p) in collections.items()}
+            inputs, selected = select_roles(spec, columns, present, rest_order)
+            self.selected = {k: v.numpy() for k, v in selected.items()}
             for c in spec.collections.values():
                 if c.max == 1 and c.name not in inputs and c.name in collections:
-                    feats, present = collections[c.name]
-                    inputs[c.name] = self._stack(
-                        c, feats, np.zeros((len(present), 1), dtype=np.int64), present
-                    )
+                    slot = torch.zeros((len(present[c.name]), 1), dtype=torch.int64)
+                    inputs[c.name] = _stack(c, columns[c.name], slot, present[c.name])
             inputs["event"] = self._event_tensor(f, collections)
             n = len(inputs["event"])
 
@@ -370,48 +354,6 @@ class H5Dataset(Dataset):
         return torch.from_numpy(folds), len(ids), FOLD_RULE_COLUMN
 
     # ---------------------------------------------------------------- construction
-    def _role_tensor(
-        self,
-        role: RoleSpec,
-        coll: Collection,
-        feats: dict[str, np.ndarray],
-        present: np.ndarray,
-    ) -> torch.Tensor:
-        taken = self._taken.setdefault(role.collection, np.zeros_like(present))
-        if role.selector == REST:
-            keys = (
-                self._last_keys.get(role.collection)
-                if self.rest_order == "selector"
-                else None
-            )
-            keys = (-feats["pt"],) if keys is None else keys
-        else:
-            keys = _selector_keys(role, feats)
-            self._last_keys[role.collection] = keys
-        idx, valid = _take(keys, present & ~taken, role.n)
-        rows = np.arange(len(present))[:, None]
-        for j in range(role.n):  # mark the chosen members as consumed
-            taken[rows[:, 0], idx[:, j]] |= valid[:, j]
-        self.selected[role.name] = np.where(valid, idx, -1).astype(np.int64)
-        return self._stack(coll, feats, idx, valid)
-
-    @staticmethod
-    def _stack(
-        coll: Collection,
-        feats: dict[str, np.ndarray],
-        idx: np.ndarray,
-        valid: np.ndarray,
-    ) -> torch.Tensor:
-        """(N, len(features) + 1, n): features in configuration order, presence flag last, padding -1;
-        float32 (the columns are cast here). Columns read only for a selector are not stacked."""
-        n, slots = idx.shape
-        rows = np.arange(n)[:, None]
-        x = np.full((n, len(coll.features) + 1, slots), -1.0, dtype=np.float32)
-        for i, k in enumerate(coll.features):
-            x[:, i] = np.where(valid, feats[k][rows, idx], -1.0).astype(np.float32)
-        x[:, -1] = np.where(valid, 1.0, -1.0)
-        return torch.from_numpy(x)
-
     def _event_tensor(self, f: h5py.File, collections: dict) -> torch.Tensor:
         seq = next((c.name for c in used_collections(self.spec) if c.max > 1), None)
         n = len(collections[seq][1]) if seq else len(f[WEIGHT_KEY])
@@ -486,11 +428,11 @@ __all__ = [
     "NO_FOLD",
     "WEIGHT_KEY",
     "H5Dataset",
-    "check_masked_classes",
     "columns_to_read",
     "event_source",
     "fold_of",
     "group_candidates",
+    "masked_classes_file_problems",
     "masked_label_problems",
     "read_flag",
     "resolve_group",

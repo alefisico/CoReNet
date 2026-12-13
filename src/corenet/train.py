@@ -206,7 +206,7 @@ def parse_masked_classes(entries: list[str]) -> dict[str, list[str]]:
     return out
 
 
-def check_masked_classes(masked_classes: dict, spec: NetworkSpec) -> None:
+def check_masked_classes_config(masked_classes: dict, spec: NetworkSpec) -> None:
     """Every masked class is one of ``spec.classes`` and at least one class stays unmasked per flag."""
     for flag, classes in masked_classes.items():
         unknown = [c for c in classes if c not in spec.classes]
@@ -820,7 +820,7 @@ def resolve_recipe(args, config: dict, spec: NetworkSpec | None = None):
     args.finetune_layers = parse_finetune_layers(args.finetune_layers)
     _check_recipe({k: getattr(args, k) for k in RECIPE_DEFAULTS})
     if spec is not None:
-        check_masked_classes(args.masked_classes, spec)
+        check_masked_classes_config(args.masked_classes, spec)
     return args
 
 

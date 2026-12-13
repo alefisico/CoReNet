@@ -10,8 +10,9 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+from helpers import train_hh4b
 from synthetic import write_synthetic
-from test_train import BBWW, HH4B, _train
+from test_train import BBWW, HH4B
 
 from corenet import evaluate, report
 
@@ -85,7 +86,7 @@ def test_report_with_targets_and_all_events() -> None:
         data = write_synthetic(tmp / "hh4b_all.h5", "hh4b")
         _add_targets(data)
         out_dir = tmp / "run"
-        _train(data, out_dir)
+        train_hh4b(data, out_dir)
         _evaluate_all(out_dir, data)
         page = _report(out_dir, data)
         assert "Pairing accuracy of the argmax view of HH" in page
@@ -104,7 +105,7 @@ def test_report_without_targets_and_train_predictions() -> None:
         tmp = Path(tmp)
         data = write_synthetic(tmp / "hh4b_all.h5", "hh4b")
         out_dir = tmp / "run"
-        _train(data, out_dir)
+        train_hh4b(data, out_dir)
         page = _report(out_dir, data, "--max-events", "500")
         # hypotheses: view probabilities and argmax shares, but no pairing accuracy (no TARGETS)
         assert "Highest view probability per event and class on the test folds" in page

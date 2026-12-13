@@ -140,7 +140,13 @@ def check_config(path, report: Report) -> NetworkSpec | None:
         report.ok(
             sec,
             f"role `{r.name}`: {r.n} x `{r.collection}` selected by `{r.selector}`{how} "
-            f"(reads {', '.join(r.columns)} for the selection)",
+            f"(reads {', '.join(r.columns)} for the selection)"
+            + (f", presented by decreasing `{r.order}`" if r.order else "")
+            + (
+                f", with the extra input `rank` (position when ranked by `{r.rank}`)"
+                if r.rank is not None
+                else ""
+            ),
         )
     for h, T in model.tables.items():
         nodes = ", ".join(f"{n} ({T.nodes[n].n})" for n in model.levels[h])
@@ -379,7 +385,7 @@ def check_data(
                             sec, f"class `{c}` (label {i}) has no events in this file"
                         )
         if masked_classes:
-            problems = loader.check_masked_classes(f, spec, masked_classes)
+            problems = loader.masked_classes_file_problems(f, spec, masked_classes)
             for p in problems:
                 report.fail(sec, p)
             if not problems:
@@ -604,11 +610,11 @@ def validate(
             except Exception:
                 rest_order = "pt"
         try:  # an invalid masked_classes is already reported by check_config
-            from .train import check_masked_classes
+            from .train import check_masked_classes_config
 
             trainer = read_config_dict(config).get("trainer") or {}
             masked_classes = trainer.get("masked_classes") or {}
-            check_masked_classes(masked_classes, spec)
+            check_masked_classes_config(masked_classes, spec)
         except Exception:
             masked_classes = {}
         check_data(

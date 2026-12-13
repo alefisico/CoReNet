@@ -18,6 +18,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 import yaml
+from helpers import train_hh4b
 from synthetic import write_synthetic
 
 from corenet import evaluate, train, validate
@@ -31,33 +32,17 @@ HH4B = repo / "examples/hh4b/hh4b.yaml"
 
 
 def _train(data: Path, out_dir: Path, *extra: str, epochs: int = 3) -> dict:
-    """corenet-train on the synthetic hh4b file: fold 0 held out, fold 1 validation, freeze at epoch 2."""
-    train.main(
-        [
-            "--config",
-            str(HH4B),
-            "--input",
-            str(data),
-            "--output-dir",
-            str(out_dir),
-            "--fold",
-            "0",
-            "--exclude-folds",
-            "1",
-            "--epochs",
-            str(epochs),
-            "--batch-size-init",
-            "256",
-            "--freeze-epoch",
-            "2",
-            "--seed",
-            "7",
-            "--device",
-            "cpu",
-            *extra,
-        ]
+    """Seed 7, batch size 256, freeze at epoch 2."""
+    return train_hh4b(
+        data,
+        out_dir,
+        "--seed",
+        "7",
+        *extra,
+        epochs=epochs,
+        batch_size=256,
+        freeze_epoch=2,
     )
-    return json.loads((out_dir / "history_fold0.json").read_text())
 
 
 def _state(out_dir: Path) -> dict:

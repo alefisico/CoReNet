@@ -1,9 +1,8 @@
-# The software DOI and the preferred-citation (article) are filled in after the first release.
 cff-version: 1.2.0
 message: "If you use CoReNet, please cite it as below."
 title: "CoReNet: Combinatorial Residual Network"
 type: software
-version: 1.0.0
+version: 1.1.0
 date-released: "2026-10-22"
 license: MIT
 repository-code: "https://github.com/cms-cmu/CoReNet"
@@ -30,7 +29,7 @@ preferred-citation:
       affiliation: "Carnegie Mellon University"
     - family-names: "Bryant"
       given-names: "Patrick"
-      orcid: "https://orcid.org/0001-8145-6322"
+      orcid: "https://orcid.org/0000-0001-8145-6322"
       affiliation: "Carnegie Mellon University"
     - family-names: "Gomez Espinosa"
       given-names: "Alejandro"

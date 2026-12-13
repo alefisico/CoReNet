@@ -20,6 +20,7 @@ Changing one of these gives a different network: validate the file with `corenet
 | `kv_projection` | true | reduced-size projections when candidates are compared |
 | `phase_symmetric` | true | phase-symmetric layers |
 | `reflect_eta` | true | use the forward–backward symmetry of the detector |
+| `symmetric_pairs` | false | acts on every node made of two interchangeable objects taken directly from a collection, e.g. the two b jets of a Higgs candidate (`H1: [b, b]`) or the two jets of a W (`W_had: [q, q]`). `true`: the node gives the same result whichever of the two objects comes first (its layers run for both orders with the same weights and the results are averaged; no parameters are added). `false`: the two objects are read in the order of their candidate line. A node made of two composite objects (HH from its two Higgs candidates) is already symmetric in the default network; the switch does not act on it, and it has no option of its own |
 | `head_weights` | 1.0 each | weight in the loss of the extra score of every output after the first, e.g. `{ttbar: 1.0}` |
 
 ## Training settings: `trainer:` or `corenet-train` flags
@@ -84,5 +85,6 @@ the thing most often changed ([EventInfo.md](./EventInfo.md)):
 |---|---|
 | how the b jets are chosen | `b: jets pt 4` (the four leading jets, b tag ignored) instead of `b: jets btag 4` |
 | how many other jets the Higgs candidates see | `other: jets rest 4` instead of `other: jets rest 8` |
+| the order in which the b jets are given, the b-tag index as an input | `b: jets btag 4 order pt rank btag` (`order <column>`, `rank <column>`) |
 
 Any change in `objects` or `training:` is a new network: run `corenet-validate` and retrain.

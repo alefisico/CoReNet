@@ -307,9 +307,17 @@ def test_lexicographic_order_matches_old_key(name, group):
             f[f"INPUTS/{group}/{k}"][...].astype(np.float32) for k in ("pt", "btag")
         )
     old = np.argsort(np.where(mask, -(btag * 1e6 + pt), np.inf), axis=1, kind="stable")
-    from corenet.data.h5 import _take
+    from corenet.data.roles import _lexsort
 
-    new, _ = _take((-btag, -pt), mask, mask.shape[1])
+    keys = [~mask, -btag, -pt]
+    new = _lexsort(
+        [
+            torch.from_numpy(k).to(torch.int8)
+            if k.dtype == bool
+            else torch.from_numpy(k)
+            for k in keys
+        ]
+    ).numpy()
     n_avail = mask.sum(1)
     for i in range(len(mask)):
         assert np.array_equal(old[i, : n_avail[i]], new[i, : n_avail[i]]), i

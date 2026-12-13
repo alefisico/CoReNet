@@ -26,6 +26,7 @@ training:
   kv_projection: true      # reduced-size projections when candidates are compared
   phase_symmetric: true    # phase-symmetric layers
   reflect_eta: true        # use the forward-backward symmetry of the detector
+  symmetric_pairs: false  # true: a node of two interchangeable jets does not depend on their order
   head_weights: {}         # loss weight of each auxiliary output (none in this network)
 
 # ---- training settings (read by corenet-train; a command-line flag overrides the value here)

@@ -15,7 +15,9 @@ Candidate enumeration from a decay tree, and the index-gather reinforce layers.
    parent pixel ``[c_1 .. c_k, parent]`` and applies a kernel = stride = k+1 GBN convolution. With
    ``symmetric_pair=True`` (k = 2, interchangeable composite children) the pair is replaced by its
    fixed symmetric / antisymmetric combinations. ``ResNetBlock`` alternates these reinforce layers with
-   pixel-wise convolutions of the children.
+   pixel-wise convolutions of the children; with ``symmetric_output=True`` (k = 2, two interchangeable
+   leaves and ``training.symmetric_pairs``) it runs both child orders with the same weights and
+   averages its outputs.
 """
 
 from __future__ import annotations
@@ -275,7 +277,13 @@ class ReinforceLayer(nn.Module):
 class ResNetBlock(nn.Module):
     """``nLayers`` reinforce steps of parent pixels ``xx`` from child pixels ``x``, with pixel-wise
     convolutions refining ``x`` in between and residuals ``x0`` / ``xx0``. With ``xx0Update=False``
-    (top node) only the updated parent pixels are returned, otherwise also their new residual."""
+    (top node) only the updated parent pixels are returned, otherwise also their new residual.
+
+    ``symmetric_output`` (k = 2 only): every parent candidate is processed for both orders of its two
+    children, ``[a, b, parent]`` and ``[b, a, parent]``, as 2P parent pixels in the same calls (same
+    weights, one GBN call per layer, so the statistics are those of both orders together), and the
+    outputs -- the activated pixels and the residual -- are averaged over the two orders. The result is
+    invariant under exchanging the children, with no parameters or buffers added."""
 
     def __init__(
         self,
@@ -283,6 +291,7 @@ class ResNetBlock(nn.Module):
         child_index,
         phase_symmetric=True,
         symmetric_pair=False,
+        symmetric_output=False,
         device="cuda",
         prefix="",
         nLayers=2,
@@ -292,6 +301,13 @@ class ResNetBlock(nn.Module):
         self.d = d
         self.device = device
         self.xx0Update = xx0Update
+        self.symmetric_output = symmetric_output
+        if symmetric_output:  # parent pixels [P in order (a, b) | P in order (b, a)]
+            idx = torch.as_tensor(child_index, dtype=torch.long)
+            assert idx.dim() == 2 and idx.shape[1] == 2, (
+                "symmetric_output needs exactly two children"
+            )
+            child_index = torch.cat([idx, idx.flip(1)])
         reinforce, conv = [], []
         for i in range(1, nLayers + 1):
             if i != nLayers:  # the final x update is never used
@@ -325,6 +341,9 @@ class ResNetBlock(nn.Module):
 
     def forward(self, x, xx, x0, xx0):
         # x: child pixels, xx: parent pixels (one per candidate); x0 / xx0: their residual (pre-activation) copies
+        # symmetric_output: one copy of every parent per child order; x is order independent
+        if self.symmetric_output:
+            xx, xx0 = xx.repeat(1, 1, 2), xx0.repeat(1, 1, 2)
         for i, conv in enumerate(self.conv):
             xx = self.reinforce[i](x, xx)
             x = conv(x)
@@ -334,6 +353,12 @@ class ResNetBlock(nn.Module):
             x = NonLU(x)
         xx = self.reinforce[-1](x, xx)
         xx = xx + xx0
+        # symmetric_output: average over the two orders, after the non-linearity
+        if self.symmetric_output:
+            bs, d, P2 = xx.shape
+            xx0 = xx.view(bs, d, 2, P2 // 2).mean(dim=2)
+            xx = NonLU(xx).view(bs, d, 2, P2 // 2).mean(dim=2)
+            return (xx, xx0) if self.xx0Update else xx
         if self.xx0Update:
             xx0 = xx.clone()
             xx = NonLU(xx)

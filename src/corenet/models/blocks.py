@@ -59,6 +59,10 @@ class GhostBatchNorm1d(nn.Module):
             "nGhostBatches",
             torch.tensor(number_of_ghost_batches * nAveraging, dtype=torch.long),
         )
+        # the forward pass branches and reshapes on these Python copies of the two buffers, so that it never
+        # reads a value back from the device; they follow setGhostBatches and every load_state_dict
+        self._n_ghost = number_of_ghost_batches * nAveraging
+        self._ghost_batch_size = ghost_batch_size
         self.conv = False
         self.gamma = None
         self.bias = None
@@ -126,20 +130,32 @@ class GhostBatchNorm1d(nn.Module):
         self.nGhostBatches = torch.tensor(nGhostBatches, dtype=torch.long).to(
             self.nGhostBatches.device
         )
+        self._n_ghost = int(nGhostBatches)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        self._n_ghost = int(self.nGhostBatches)
+        self._ghost_batch_size = int(self.ghost_batch_size)
 
     def forward(self, x, mask=None):
         batch_size = x.shape[0]
         pixels = x.shape[2]
-        pixel_groups = torch.div(pixels, self.stride, rounding_mode="trunc")
+        pixel_groups = pixels // self.stride
 
-        if self.training and self.nGhostBatches != 0:
-            self.ghost_batch_size = batch_size // self.nGhostBatches.abs()
+        if self.training and self._n_ghost != 0:
+            n_ghost = abs(self._n_ghost)
+            ghost_batch_size = batch_size // n_ghost
+            if (
+                ghost_batch_size != self._ghost_batch_size
+            ):  # the buffer is in the state dict
+                self.ghost_batch_size.fill_(ghost_batch_size)
+                self._ghost_batch_size = ghost_batch_size
             x = (
                 x.transpose(1, 2)
                 .contiguous()
                 .view(
-                    self.nGhostBatches.abs(),
-                    self.ghost_batch_size * pixel_groups,
+                    n_ghost,
+                    ghost_batch_size * pixel_groups,
                     self.stride,
                     self.features,
                 )
@@ -152,8 +168,8 @@ class GhostBatchNorm1d(nn.Module):
             else:
                 # masked mean and std for each ghost batch
                 mask = mask.view(
-                    self.nGhostBatches.abs(),
-                    self.ghost_batch_size * pixel_groups,
+                    n_ghost,
+                    ghost_batch_size * pixel_groups,
                     self.stride,
                     1,
                 )
@@ -182,7 +198,7 @@ class GhostBatchNorm1d(nn.Module):
                     self.s.copy_(bs)
                     self.initialized = True
 
-            if self.nGhostBatches > 0:
+            if self._n_ghost > 0:
                 x = x - gbm
                 x = x / gbs
             else:
@@ -371,7 +387,8 @@ class MinimalAttention(nn.Module):
             bs, self.h, 1, qsl, vsl
         )  # extra dim for broadcasting over features
         if mask is not None:
-            score = score.masked_fill(mask, self.negativeInfinity)
+            # a Python number: no read-back of a tensor value
+            score = score.masked_fill(mask, -1e9)
 
         v_weights = F.softmax(
             score, dim=4

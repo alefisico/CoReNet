@@ -22,6 +22,9 @@ pixi shell                       # activate; or prefix every command with `pixi 
 pixi itself is a single static binary (`curl -fsSL https://pixi.sh/install.sh | sh`) that needs no root
 access. The environment is built for Linux (x86-64) with an NVIDIA GPU (CUDA 12).
 
+`pixi.toml` needs a recent pixi (tested with 0.86.0). If pixi reports an error in `pixi.toml` at the
+`platforms` line, update it with `pixi self-update`.
+
 This installs the command-line tools `corenet-validate`, `corenet-train`, `corenet-evaluate`,
 `corenet-export` and `corenet-report` (each has `--help`), and the Python package `corenet`. The unit tests run with
 `pytest tests`.
@@ -30,7 +33,7 @@ This installs the command-line tools `corenet-validate`, `corenet-train`, `coren
 
 | package | minimum version | used for |
 |---|---|---|
-| Python | 3.9 | |
+| Python | 3.11 | |
 | PyTorch | 2.0 | the network |
 | NumPy | 1.21 | |
 | h5py | 3.0 | input and prediction files |
@@ -110,7 +113,8 @@ need not be a feature, and a feature named `btag` would be one more network inpu
 file holds all jets of the event, and the b jets are chosen when it is loaded. For more details on specifying the event decay, check [docs/EventInfo.md](docs/EventInfo.md), and for the input file itself, check [docs/Dataset.md](docs/Dataset.md).
 
 The full-statistics files (454,261 HH → bb̄bb̄ events, 292,285 HH → bb̄WW events, 423,753 ttH and tt̄
-events) are distributed separately on Zenodo ([doi:10.5281/zenodo.23567532](https://doi.org/10.5281/zenodo.23567532)); download them into `examples/data/` as `hh4b_all.h5`,
+events) are distributed separately on Zenodo ([doi:10.5281/zenodo.23567532](https://doi.org/10.5281/zenodo.23567532)), with an identical copy on the Hugging Face Hub
+([aniketkhanal/corenet-training-samples](https://huggingface.co/datasets/aniketkhanal/corenet-training-samples)); download them into `examples/data/` as `hh4b_all.h5`,
 `bbww_all.h5` and `tth_all.h5`.
 
 ## Usage
@@ -221,7 +225,7 @@ assign the jets the same way (for `b: jets btag 4`, the four jets most likely to
 
 | input | shape | content |
 |---|---|---|
-| one per set of assigned jets, e.g. `b`, `other` | (N, features + 1, n) | the `features` of the `n` jets, in configuration order, plus a presence flag |
+| one per set of assigned jets, e.g. `b`, `other` | (N, features + 1, n); (N, features + 2, n) with `rank` | the `features` of the `n` jets, in configuration order, then the `rank` input of a line with `rank <column>`, plus a presence flag |
 | one per single object, e.g. `lepton`, `met` | (N, features + 1, 1) | the same for a single object |
 | `event` | (N, n_event) | the event quantities (`nSelJets`, `HT`, ...) |
 
@@ -237,6 +241,20 @@ and `event` (N, 2); for HH → bb̄WW `b` (N, 5, 2), `q` (N, 5, 2), `lepton` (N,
 | `class_probabilities` | (N, n_classes) | probability of every class, columns `["rest", <outputs>...]` |
 | `views_<hypothesis>` | (N, V) | probability of every pairing of a hypothesis with several pairings |
 | `head_<output>` | (N,) | the extra binary score of every output after the first |
+
+In Python, `CoReNet.view_names("HH")` gives the pairing of every column of `views_HH` (`01|23`, ...) and
+`CoReNet.head_parameters()` the parameters of the output layers (those `--finetune-layers` trains by default).
+
+```python
+import onnxruntime as ort
+from corenet import load_config
+from corenet.data import H5Dataset
+
+ds = H5Dataset("examples/data/hh4b_small.h5", load_config("examples/hh4b/hh4b.yaml"))
+sess = ort.InferenceSession("runs/hh4b/export/model_fold0.onnx")
+feeds = {i.name: ds.inputs[i.name][:100].numpy() for i in sess.get_inputs()}
+class_probabilities, views_HH = sess.run(None, feeds)
+```
 
 ### Report
 
@@ -258,17 +276,6 @@ Output:
 | `report.html` | self-contained page: run summary, training curves, ROC / AUC / score distributions, view probabilities and pairing accuracy against `TARGETS`, the inputs as the network embeds them, the raw inputs and the event weights ([docs/Report.md](docs/Report.md)) |
 
 Open `report.html` in any browser; from a cluster, copy it to your machine first (`scp <host>:runs/bbww/report.html .`).
-
-```python
-import onnxruntime as ort
-from corenet import load_config
-from corenet.data import H5Dataset
-
-ds = H5Dataset("examples/data/hh4b_small.h5", load_config("examples/hh4b/hh4b.yaml"))
-sess = ort.InferenceSession("runs/hh4b/export/model_fold0.onnx")
-feeds = {i.name: ds.inputs[i.name][:100].numpy() for i in sess.get_inputs()}
-class_probabilities, views_HH = sess.run(None, feeds)
-```
 
 ## Contributors
 

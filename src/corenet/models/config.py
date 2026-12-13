@@ -8,6 +8,7 @@ The file grammar::
 
     objects:     jets: {features: [pt, eta, phi, mass], max: 12}         # collection: features = network inputs
                  b: jets btag 4                                          # role: <collection> <column> <n> [lowest]
+                                                                         #       [order <column>] [rank <column>]
     event:       [nSelJets, HT]
     hypotheses:  HH: {H1: [b, b], H2: [b, b], context: other}
                  tt: {t_had: [b, W_had], t_lep: [b, W_lep]}               # W_had / W_lep reused by name
@@ -18,6 +19,7 @@ The file grammar::
     labels:      [multijet, HH, ttbar]     # labels to train on, in label order (0, 1, 2, ...); optional
     combine:     [HH, tt]                       # must contain the main hypothesis
     training:    {features: 8, attention_heads: 2, ...}                  # network-wide options
+                 ... symmetric_pairs: false    # true: two interchangeable objects, order-independent
     trainer:     {epochs: 20, lr: 0.01, ...}    # optional training-recipe defaults, read by corenet-train only
 
 Only ``objects``, ``hypotheses``, ``outputs`` and ``combine`` are required.
@@ -35,6 +37,8 @@ from .combinatorics import Node, Role
 KINEMATIC = ("pt", "eta", "phi", "mass")
 REST = "rest"  # the only reserved selector word: the members no earlier role took
 LOWEST = "lowest"  # trailing word of a role line: lowest value of the column first
+ORDER = "order"  # ``order <column>`` on a role line: present the selected members by decreasing <column>
+RANK = "rank"  # ``rank <column>`` on a role line, and the name of the extra feature it adds to the role
 SECTIONS = (
     "objects",
     "event",
@@ -70,12 +74,25 @@ class RoleSpec:
     selector: str  # a column of the collection's group in the file (btag, pt, mass, ...) or ``rest``
     n: int
     ascending: bool = False  # ``lowest``: the n members with the lowest value first (default: highest first)
+    # ``order <column>``: the n selected members are presented to the network by decreasing <column> (ties: in
+    # selection order) instead of in selection order; the selection itself is unchanged. None: selection order
+    order: str | None = None
+    # ``rank <column>``: one extra input channel of this role, the position of the member when the selected
+    # members are ranked by <column> (in the selection's direction: highest first, lowest first with ``lowest``;
+    # ties: highest pt, then file order, as in the selection), divided by n - 1 (so in [0, 1]); it stays with
+    # the member whatever ``order`` is.
+    # The values of <column> are not an input through this option. None: no extra channel
+    rank: str | None = None
 
     @property
     def columns(self) -> tuple[str, ...]:
-        """Columns the selector reads from the file, for the selection only: the column and pt (the tie
-        breaker; ``rest`` orders by pt or continues the previous role's order)."""
-        return ("pt",) if self.selector in (REST, "pt") else (self.selector, "pt")
+        """Columns the role reads from the file for the selection only: the column and pt (the tie breaker;
+        ``rest`` orders by pt or continues the previous role's order), and the ``order`` and ``rank`` columns."""
+        cols = ("pt",) if self.selector in (REST, "pt") else (self.selector, "pt")
+        for extra in (self.order, self.rank):
+            if extra is not None and extra not in cols:
+                cols = (*cols, extra)
+        return cols
 
 
 @dataclass
@@ -115,6 +132,10 @@ class TrainingSpec:
         True  # flip all eta so the leading member of the first role has eta >= 0
     )
     head_weights: dict[str, float] = field(default_factory=dict)
+    # a node of two interchangeable leaves (the two b of a Higgs, the two jets of a W): false reads them in
+    # slot order, true runs the reinforce block for both orders with the same weights and averages the
+    # results. Two interchangeable composites (the two Higgs of HH) always use the fixed (a+b)/2, |a-b|/2
+    symmetric_pairs: bool = False
 
 
 @dataclass
@@ -170,6 +191,14 @@ class NetworkSpec:
             if leaf in self.roles
             else self.collections[leaf]
         )
+
+    def features_of(self, leaf: str) -> list[str]:
+        """The input channels of a leaf's tensor, in order (the presence flag follows): the features of its
+        collection, then ``rank`` for a role declared with it."""
+        feats = list(self.collection_of(leaf).features)
+        if leaf in self.roles and self.roles[leaf].rank is not None:
+            feats.append(RANK)
+        return feats
 
     def selector_columns(self, collection: str) -> list[str]:
         """Columns the selectors of the roles on ``collection`` read from the file (selection only)."""
@@ -243,7 +272,13 @@ def _check_training(tr: dict) -> None:
             raise ConfigError(
                 f"training.{key} must be an integer >= 1, got {tr[key]!r}"
             )
-    for key in ("attention_gate", "kv_projection", "phase_symmetric", "reflect_eta"):
+    for key in (
+        "attention_gate",
+        "kv_projection",
+        "phase_symmetric",
+        "reflect_eta",
+        "symmetric_pairs",
+    ):
         if key in tr and not isinstance(tr[key], bool):
             raise ConfigError(f"training.{key} must be true or false, got {tr[key]!r}")
     hw = tr.get("head_weights", {})
@@ -259,13 +294,26 @@ def _check_training(tr: dict) -> None:
 def _parse_role(name: str, text: str, collections: dict[str, Collection]) -> RoleSpec:
     """``<collection> <column> <n>``: the n members with the highest value of ``column`` (ties: highest pt);
     ``<collection> <column> <n> lowest``: the lowest first; ``<collection> rest <n>``: the members no earlier
-    role took. ``column`` is any per-member dataset of the collection's group in the file."""
-    m = re.fullmatch(rf"\s*(\w+)\s+(\w+)\s+(\d+)(?:\s+({LOWEST}))?\s*", text)
+    role took. ``column`` is any per-member dataset of the collection's group in the file. Optional, after
+    these and in this sequence: ``order <column>`` (present the selected members by decreasing <column>
+    instead of in selection order) and ``rank <column>`` (extra input channel: position of the member when
+    the selected members are ranked by <column>, scaled to [0, 1])."""
+    if re.fullmatch(rf".*\s{RANK}\s*", text):
+        raise ConfigError(
+            f"objects.{name}: '{RANK}' needs its column, '{RANK} <column>' "
+            f"(e.g. 'jets btag 4 {ORDER} pt {RANK} btag'), got {text!r}"
+        )
+    m = re.fullmatch(
+        rf"\s*(\w+)\s+(\w+)\s+(\d+)(?:\s+({LOWEST}))?(?:\s+{ORDER}\s+(\w+))?(?:\s+{RANK}\s+(\w+))?\s*",
+        text,
+    )
     if not m:
         raise ConfigError(
-            f"objects.{name}: expected '<collection> <column> <n> [{LOWEST}]', got {text!r}"
+            f"objects.{name}: expected '<collection> <column> <n> [{LOWEST}]', got {text!r} "
+            f"(optionally followed by '{ORDER} <column>' and / or '{RANK} <column>', in this sequence)"
         )
     coll, sel, n, tail = m.group(1), m.group(2), int(m.group(3)), m.group(4)
+    order, rank = m.group(5), m.group(6)
     if coll not in collections:
         raise ConfigError(f"objects.{name}: unknown collection {coll!r}")
     if sel == REST and tail is not None:
@@ -276,7 +324,17 @@ def _parse_role(name: str, text: str, collections: dict[str, Collection]) -> Rol
         raise ConfigError(
             f"objects.{name}: n={n} must be within 1..max={collections[coll].max} of {coll}"
         )
-    return RoleSpec(name, coll, sel, n, ascending=tail == LOWEST)
+    if sel == REST and (order is not None or rank is not None):
+        raise ConfigError(
+            f"objects.{name}: '{REST}' takes no '{ORDER}' or '{RANK}' (its order is the rest_order option)"
+        )
+    if rank is not None and RANK in collections[coll].features:
+        raise ConfigError(
+            f"objects.{name}: '{RANK}' adds a feature named {RANK!r}, which {coll} already has"
+        )
+    return RoleSpec(
+        name, coll, sel, n, ascending=tail == LOWEST, order=order, rank=rank
+    )
 
 
 def _parse_tree(
@@ -545,6 +603,8 @@ def load_config(path: str | Path) -> NetworkSpec:
 __all__ = [
     "KINEMATIC",
     "LOWEST",
+    "ORDER",
+    "RANK",
     "REST",
     "SECTIONS",
     "AttentionSpec",

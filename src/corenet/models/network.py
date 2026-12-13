@@ -39,9 +39,8 @@ from .combinatorics import ResNetBlock, build_hypothesis_table
 from .config import KINEMATIC, ConfigError, NetworkSpec
 from .fourvectors import NonLU, PxPyPzE, addFourVectors, diObjectMass
 
-MASKED_LOGIT = (
-    -1e4
-)  # selector logit of an absent view (finite, so an all-absent event stays finite)
+# selector logit of an absent view (finite, so an all-absent event stays finite)
+MASKED_LOGIT = -1e4
 
 
 # ------------------------------------------------------------------------------- small helpers
@@ -124,12 +123,10 @@ class _Context(nn.Module):
 
     def __init__(self, d, heads, phase_symmetric, gate, kv, device, n_extra=0):
         super().__init__()
-        self.embed = _Embed(
-            4 + n_extra, d, phase_symmetric, "attention jet", device
-        )  # log pt, eta, log m, flag (+ the context role's extra features)
-        self.pair = _Embed(
-            3, d, phase_symmetric, "M(a,b), dPhi(a,b)", device
-        )  # log(1+M), dphi, pair-type flag
+        # log pt, eta, log m, flag (+ the context role's extra features)
+        self.embed = _Embed(4 + n_extra, d, phase_symmetric, "attention jet", device)
+        # log(1+M), dphi, pair-type flag
+        self.pair = _Embed(3, d, phase_symmetric, "M(a,b), dPhi(a,b)", device)
         kw = dict(
             heads=heads,
             phase_symmetric=phase_symmetric,
@@ -197,6 +194,21 @@ class CoReNet(nn.Module):
         for T in self.tables.values():
             self.canonical.update({n: n for n in T.nodes})
             self.canonical.update(T.aliases)
+        # per hypothesis: node -> (parent node, its child slots holding the node) when every candidate of the
+        # node sits in exactly one of those slots (the dphi to the parent is then defined); topology only
+        self.parent_dphi = {h: self._parent_dphi(h) for h in spec.hypotheses}
+        # the index columns of the candidate tables, on the model's device (non-persistent: not in the state dict)
+        self._pairing: dict[tuple[str, str, int], str] = {}
+        for h, T in self.tables.items():
+            for node, nt in T.nodes.items():
+                if nt.child_index is None:
+                    continue
+                for j in range(nt.child_index.shape[1]):
+                    name = f"pairing_index_{len(self._pairing)}"
+                    self.register_buffer(
+                        name, nt.child_index[:, j].contiguous(), persistent=False
+                    )
+                    self._pairing[h, node, j] = name
 
         # ---- embeddings
         self.dA = len(spec.event)
@@ -232,21 +244,21 @@ class CoReNet(nn.Module):
                     continue
                 nt = T.nodes[node]  # candidate table of this node
                 k = len(nt.children)  # decay products per candidate
-                n_in = (
-                    3 if node in self.tops else 4
-                )  # node features: log pt, eta, log m (+ dphi to its parent)
+                # node features: log pt, eta, log m (+ dphi to its parent)
+                n_in = 3 if node in self.tops else 4
                 self.node_embed[node] = _Embed(n_in, self.d, ps, node, device)
                 children_composite = all(c not in self.leaves for c in nt.children)
-                groups = [
-                    [p * k + j for j in range(k)] for p in range(nt.n)
-                ]  # per-slot child pixels
+                pair = nt.symmetric_children and k == 2  # two interchangeable children
+                # per-slot child pixels
+                groups = [[p * k + j for j in range(k)] for p in range(nt.n)]
                 self.resnet[node] = ResNetBlock(
                     self.d,
                     groups,
                     phase_symmetric=ps,
-                    symmetric_pair=(
-                        nt.symmetric_children and children_composite and k == 2
-                    ),
+                    symmetric_pair=pair and children_composite,
+                    symmetric_output=pair
+                    and not children_composite
+                    and tr.symmetric_pairs,
                     device=device,
                     prefix=f"{node} ",
                     nLayers=2,
@@ -274,21 +286,17 @@ class CoReNet(nn.Module):
         # entry is 1): it is registered as a fixed pairwise MERGE of query, partner and pair features.
         self.attention = nn.ModuleDict()
         self.merge = nn.ModuleDict()
-        self.attention_pair = (
-            nn.ModuleDict()
-        )  # (log(1+M), dR, dphi) embedder, both kinds
+        # (log(1+M), dR, dphi) embedder, both kinds
+        self.attention_pair = nn.ModuleDict()
         self.attention_nodes: dict[str, tuple[str, str]] = {}
         self.merge_nodes: dict[str, tuple[str, str]] = {}
         for a in spec.attention:
-            q, k = (
-                self.canonical[a.query],
-                self.canonical[a.keys],
-            )  # query node and keys node of the edge
+            # query node and keys node of the edge
+            q, k = (self.canonical[a.query], self.canonical[a.keys])
             key = f"{a.query}>{a.keys}"
             cq, ck = self._candidates(q), self._candidates(k)
-            if (
-                q == k
-            ):  # self-attention: the views of one node share members by construction -> mask the diagonal only
+            # self-attention: the views of one node share members by construction -> mask the diagonal only
+            if q == k:
                 same = torch.eye(len(cq), dtype=torch.bool)
             else:  # a query candidate never attends to a key candidate sharing a member
                 same = torch.tensor(
@@ -330,6 +338,16 @@ class CoReNet(nn.Module):
                     device=device,
                 )
         self.edge_nodes = {**self.attention_nodes, **self.merge_nodes}
+        # ``context``: for every first-level candidate, the context objects that are its own constituents (it
+        # must not attend to them); fixed by the decay structure and the configured slot counts
+        self._context_same_buffer: dict[str, str] = {}
+        for h, hs in spec.hypotheses.items():
+            if hs.context:
+                name = f"context_same_{len(self._context_same_buffer)}"
+                self.register_buffer(
+                    name, self._context_same(h, hs.context), persistent=False
+                )
+                self._context_same_buffer[h] = name
 
         # ---- relations
         self.relation_embed = nn.ModuleDict()
@@ -406,14 +424,68 @@ class CoReNet(nn.Module):
         nodes = [n for n in T.nodes if n not in self.leaves]
         return sorted(nodes, key=dep)
 
-    def _extras(self, role):
-        feats = self.spec.collection_of(role).features
+    def _context_leaves(self, h, crole):
+        """The leaves of hypothesis ``h`` that are context objects besides the context role ``crole``."""
+        T = self.tables[h]
         return [
-            f for f in feats if f not in KINEMATIC
-        ]  # every non-kinematic feature is an input
+            c
+            for c in self.leaf_order
+            if c != crole and any(c in T.nodes[n].children for n in self.levels[h])
+        ]
+
+    def _context_same(self, h, crole):
+        """(1, P, S) bool: candidate p of the first-level node of ``h`` sits on context object s."""
+        T = self.tables[h]
+        first = self.levels[h][0]
+        roles = self._context_leaves(h, crole)
+        offset, pos = {}, 0
+        for r in roles:
+            offset[r] = pos
+            pos += self.leaves[r].n
+        S = pos + self.leaves[crole].n
+        same = torch.zeros(1, T.nodes[first].n, S, dtype=torch.bool)
+        for p, cand in enumerate(T.nodes[first].candidates):
+            for role, slot in cand:
+                if role in offset:
+                    same[0, p, offset[role] + slot] = True
+        return same
+
+    def _pairing_index(self, h, node, j):
+        """(P,) long on the model's device: for every candidate of ``node`` in hypothesis ``h``, the index of
+        the candidate of its ``j``-th child in that child's table."""
+        return getattr(self, self._pairing[h, node, j])
+
+    def _parent_dphi(self, h):
+        """node -> (parent, [child slot j, ...]) for the non-top composite nodes of ``h`` whose candidates
+        each sit in exactly one slot of one parent node (all slots of that parent together cover them once)."""
+        T = self.tables[h]
+        parent_of = {}
+        for node in self.levels[h]:
+            for j, c in enumerate(T.nodes[node].children):
+                if c not in self.leaves:
+                    parent_of.setdefault(c, []).append((node, j))
+        out = {}
+        for node in self.levels[h]:
+            parents = parent_of.get(node, [])
+            pnodes = {pn for pn, _ in parents}
+            if node in self.tops or len(pnodes) != 1:
+                continue
+            pnode = next(iter(pnodes))
+            js = [j for _, j in parents]
+            allidx = torch.cat([T.nodes[pnode].child_index[:, j] for j in js])
+            P = T.nodes[node].n
+            if allidx.numel() == P and allidx.unique().numel() == P:
+                out[node] = (pnode, js)
+        return out
+
+    def _extras(self, role):
+        # the collection's features (+ rank of a role declared with it)
+        feats = self.spec.features_of(role)
+        # every non-kinematic feature is an input
+        return [f for f in feats if f not in KINEMATIC]
 
     def _kinematic_channels(self, role):
-        feats = self.spec.collection_of(role).features
+        feats = self.spec.features_of(role)
         return [feats.index(k) if k in feats else None for k in KINEMATIC]
 
     def _table_of(self, name):
@@ -455,9 +527,12 @@ class CoReNet(nn.Module):
             for i, c in enumerate(chans):
                 if c is not None:
                     kin[:, i] = x[:, c]
-            feats = self.spec.collection_of(r).features
+            feats = self.spec.features_of(r)
             extras = [feats.index(f) for f in self._extras(r)]
-            leaf_extra[r] = x[:, extras, :] if extras else None
+            # slices, not a list index: a list index is copied from the host at every call
+            leaf_extra[r] = (
+                torch.cat([x[:, i : i + 1] for i in extras], 1) if extras else None
+            )
             leaf_present[r] = x[:, -1, :] != -1  # presence flag is the last channel
             # the raw flag channel, fed to the context objects as given: the loader writes +1/-1 there (so
             # this equals where(present, 1, -1)); an external caller may put a 0/1 quality flag in it (-1 =
@@ -548,7 +623,7 @@ class CoReNet(nn.Module):
             nt = T.nodes[node]
             vecs, vecsP, pres = [], [], None
             for j, c in enumerate(nt.children):
-                idx = nt.child_index[:, j]
+                idx = self._pairing_index(h, node, j)
                 if c in self.leaves:
                     vecs.append(leaf_kin[c][:, :, idx])
                     vecsP.append(None)
@@ -568,14 +643,6 @@ class CoReNet(nn.Module):
         # log features
         lf = {c: log_kinematics(k) for c, k in leaf_kin.items()}
         nf = {node: log_kinematics(kin[node]) for node in self.levels[h]}
-        # unique-parent map: node -> (parent, slot) if every candidate sits in exactly one parent slot
-        parent_of = {}
-        for node in self.levels[h]:
-            nt = T.nodes[node]
-            for j, c in enumerate(nt.children):
-                if c in self.leaves:
-                    continue
-                parent_of.setdefault(c, []).append((node, j))
         # per-slot child features of every composite node, one (n,F_j,P) tensor per child (children may
         # have different widths: a lepton carries isE/isM, MET nothing), and each node's own embedding input
         slot_feats, slot_present, embed_in = {}, {}, {}
@@ -583,7 +650,7 @@ class CoReNet(nn.Module):
             nt = T.nodes[node]
             cols, pres = [], []
             for j, c in enumerate(nt.children):
-                idx = nt.child_index[:, j]
+                idx = self._pairing_index(h, node, j)
                 f = (lf[c] if c in self.leaves else nf[c])[:, :, idx]  # (n,4,P)
                 dphi = calcDeltaPhi(nf[node], f)
                 f = torch.cat([f[:, 0:2], dphi, f[:, 3:4]], dim=1)
@@ -600,20 +667,13 @@ class CoReNet(nn.Module):
                 f = torch.cat((f[:, :2], f[:, 3:]), 1)  # no phi
             else:
                 # dphi to the parent when every candidate sits in exactly one slot of one parent node
-                # (all slots of that parent together cover the candidates once); otherwise keep phi
-                parents = parent_of.get(node, [])
-                P = f.shape[2]
-                pnodes = {pn for pn, _ in parents}
-                dphi = None
-                if len(pnodes) == 1:
-                    pnode = next(iter(pnodes))
-                    cols = [T.nodes[pnode].child_index[:, j] for pn, j in parents]
-                    allidx = torch.cat(cols)
-                    if allidx.numel() == P and allidx.unique().numel() == P:
-                        dphi = torch.empty_like(f[:, 2:3])
-                        for idx in cols:
-                            dphi[:, :, idx] = calcDeltaPhi(nf[pnode], f[:, :, idx])
-                if dphi is not None:
+                # (all slots of that parent together cover the candidates once, ``parent_dphi``); else keep phi
+                if node in self.parent_dphi[h]:
+                    pnode, js = self.parent_dphi[h][node]
+                    dphi = torch.empty_like(f[:, 2:3])
+                    for j in js:
+                        idx = self._pairing_index(h, pnode, j)
+                        dphi[:, :, idx] = calcDeltaPhi(nf[pnode], f[:, :, idx])
                     f = torch.cat([f[:, 0:2], dphi, f[:, 3:4]], dim=1)
             embed_in[node] = finite(f)
         first = self.levels[h][0]
@@ -654,11 +714,7 @@ class CoReNet(nn.Module):
         caller may put a 0/1 quality flag there instead. The mask (flag == -1) is unchanged."""
         first = self.levels[h][0]
         # every leaf of the hypothesis (jet roles and single-object collections such as lepton / MET), flag 2
-        leaf_roles = [
-            c
-            for c in self.leaf_order
-            if c != crole and any(c in T.nodes[n].children for n in self.levels[h])
-        ]
+        leaf_roles = self._context_leaves(h, crole)
         parts, flags = [], []
         for r in leaf_roles:
             parts.append(leaf_kin[r])
@@ -680,17 +736,7 @@ class CoReNet(nn.Module):
         P = d.shape[2]
         mask_do = mask.unsqueeze(1).repeat(1, P, 1)
         # a candidate must not attend to its own constituents
-        same = torch.zeros(1, P, S, dtype=torch.bool, device=o.device)
-        offset = {}
-        pos = 0
-        for r in leaf_roles:
-            offset[r] = pos
-            pos += leaf_kin[r].shape[2]
-        for p, cand in enumerate(T.nodes[first].candidates):
-            for role, slot in cand:
-                if role in offset:
-                    same[0, p, offset[role] + slot] = True
-        mask_do = mask_do | same
+        mask_do = mask_do | getattr(self, self._context_same_buffer[h])
         o_pt = torch.log(1 + o[:, 0:1])
         o_m = torch.log(1 + o[:, 3:4])
         of = torch.cat([o_pt, o[:, 1:3], o_m, o[:, 4:]], dim=1)
@@ -781,7 +827,7 @@ class CoReNet(nn.Module):
                         cols[j], cols0[j] = x[:, :, :, i], x0[:, :, :, i]
                 for j, c in enumerate(nt.children):
                     if c not in self.leaves:
-                        idx = nt.child_index[:, j]
+                        idx = self._pairing_index(h, node, j)
                         cols[j], cols0[j] = pixels[c][:, :, idx], pixels0[c][:, :, idx]
                 x = torch.stack(cols, dim=3).reshape(n, self.d, nt.n * k)
                 x0 = torch.stack(cols0, dim=3).reshape(n, self.d, nt.n * k)
@@ -790,10 +836,8 @@ class CoReNet(nn.Module):
                 xx = NonLU(xx)
                 if node in self.tops:
                     xx = self.resnet[node](x, xx, x0, xx0)
-                    pixels[node], pixels0[node] = (
-                        xx,
-                        xx,
-                    )  # a top has no residual; keep a usable q0
+                    # a top has no residual; keep a usable q0
+                    pixels[node], pixels0[node] = (xx, xx)
                 else:
                     xx, xx0 = self.resnet[node](x, xx, x0, xx0)
                     pixels[node], pixels0[node] = xx, xx0
@@ -862,9 +906,8 @@ class CoReNet(nn.Module):
         has = partner >= 0
         j = partner.clamp(min=0)
         kj = kpix[:, :, j]  # (n,d,Pq) partner pixels
-        pair = qv[
-            :, :, torch.arange(q.shape[2], device=q.device), j
-        ]  # (n,d,Pq) pair embedding (i, j)
+        # (n,d,Pq) pair embedding (i, j)
+        pair = qv[:, :, torch.arange(q.shape[2], device=q.device), j]
         x = torch.stack([q, kj, pair], dim=3).reshape(n, self.d, 3 * q.shape[2])
         delta = self.merge[key](x)  # (n,d,Pq)
         valid = has.view(1, 1, -1) & ~mask[
@@ -974,6 +1017,22 @@ class CoReNet(nn.Module):
         ):
             if isinstance(m, GhostBatchNorm1d):
                 m.setGhostBatches(nGhostBatches)
+
+    # ------------------------------------------------------------------ for downstream code
+    def view_names(self, hypothesis: str) -> list[str]:
+        """Names of the candidates of ``hypothesis`` in the column order of ``forward(...)["views"][hypothesis]``:
+        the slots of every child joined, children separated by ``|`` (HH -> 4b: ``01|23``, ``02|13``, ``03|12``).
+        A hypothesis with a single candidate has one name and no ``views`` output."""
+        return [
+            "|".join("".join(str(slot) for _, slot in child) for child in view)
+            for view in self.tables[hypothesis].views
+        ]
+
+    def head_parameters(self) -> list[nn.Parameter]:
+        """The parameters of the output layers (head_reduce, head_main, aux_heads): those that stay trainable
+        after the freeze epoch with the default ``finetune_layers``."""
+        heads = [self.head_reduce, self.head_main, self.aux_heads]
+        return [p for m in heads if m is not None for p in m.parameters()]
 
     @torch.no_grad()
     def predict_proba(self, inputs) -> torch.Tensor:

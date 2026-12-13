@@ -1,18 +1,24 @@
 """
-Parity of CoReNet with the research code it was extracted from (the ``hcr`` package of the reference
-repository, in which the network was called ``HCRGeneric``).
+Parity of CoReNet with the reference implementation it was extracted from.
 
-Skipped unless the environment variable ``CORENET_REFERENCE_REPO`` points to a checkout of that
-repository (its ``src/`` is put on ``sys.path``; its data files ``data/h5/{hh4b,bbww}_all.h5`` and
-checkpoints under ``models/`` are used when present). Nothing is written into the reference checkout.
+Skipped unless the environment variable ``CORENET_REFERENCE_CONFIG`` names a local (untracked) YAML file
+that describes the reference implementation (CONTRIBUTING.md):
 
-    CORENET_REFERENCE_REPO=/path/to/reference pytest tests/reference -s
+    root:   /path/to/reference/checkout        # its src/ is put on sys.path
+    modules:                                   # "module" or "module:attribute"
+      dataset, blocks, combinatorics, parse_config, network, train, legacy_dataset, legacy_network
+    files:                                     # relative to root
+      hh4b_config, bbww_config, hh4b_data, bbww_data, hh4b_checkpoint, bbww_checkpoint,
+      legacy_checkpoint, legacy_data
+
+Nothing is written into the reference checkout.
+
+    CORENET_REFERENCE_CONFIG=/path/to/reference.yaml pytest tests/reference -s
 
 Checks, for the HH -> 4b and HH -> bbWW example configurations:
   * the example YAML files describe the same network as the reference configurations (sections other
     than ``training`` as written, ``training`` after the defaults are filled in); for HH -> bbWW the
-    reference is the eta-reflection configuration ``configs/hcr/dscan/bbww_reflect_d8.yaml`` and its
-    trained checkpoint ``models/bbww_d8_e20bestreflect_r3_best`` (the paper's model);
+    reference is the eta-reflection configuration and its trained checkpoint (the paper's model);
   * with the same seed both code bases initialise identical state dicts (same module creation order);
     parameter counts 1,508 and 3,832;
   * the two loaders produce identical input tensors from the same HDF5 file;
@@ -27,13 +33,14 @@ Checks, for the HH -> 4b and HH -> bbWW example configurations:
   * the two trainers, run for 2 epochs with the same arguments, write checkpoints with the same
     state-dict keys, shapes and integer buffers, predict the same events in the same order and follow
     the same learning-rate and batch-size schedule (the trained weights differ by design, see above);
-  * CoReNet with the 4b configuration reproduces the reference repository's original hard-coded 4b
-    network (``hcr.models.HCR.HCR``) loaded from its trained checkpoint, torch.equal.
+  * CoReNet with the 4b configuration reproduces the original hard-coded 4b network of the reference
+    implementation (``legacy_network``) loaded from its trained checkpoint, torch.equal.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import os
 import sys
 from pathlib import Path
@@ -43,17 +50,27 @@ import pytest
 import torch
 import yaml
 
-REF = os.environ.get("CORENET_REFERENCE_REPO")
-if not REF:
-    pytest.skip("CORENET_REFERENCE_REPO is not set", allow_module_level=True)
-REF = Path(REF)
+_LOCAL = os.environ.get("CORENET_REFERENCE_CONFIG")
+if not _LOCAL:
+    pytest.skip("CORENET_REFERENCE_CONFIG is not set", allow_module_level=True)
+_LOCAL = yaml.safe_load(Path(_LOCAL).read_text())
+REF = Path(_LOCAL["root"])
 sys.path.insert(0, str(REF / "src"))
+FILES = {k: REF / v for k, v in _LOCAL["files"].items()}
 
-from hcr.data.h5_generic import H5GenericDataset as RefDataset
-from hcr.models import blocks as ref_blocks
-from hcr.models import combinatorics as ref_comb
-from hcr.models.config import parse_config as ref_parse
-from hcr.models.hcr_generic import HCRGeneric
+
+def _ref(name):
+    """The reference object ``modules.<name>`` of the local file: a module, or module:attribute."""
+    module, _, attr = _LOCAL["modules"][name].partition(":")
+    m = importlib.import_module(module)
+    return getattr(m, attr) if attr else m
+
+
+RefDataset = _ref("dataset")
+ref_blocks = _ref("blocks")
+ref_comb = _ref("combinatorics")
+ref_parse = _ref("parse_config")
+RefNetwork = _ref("network")
 
 from corenet.data import H5Dataset
 from corenet.models import blocks, combinatorics
@@ -64,19 +81,19 @@ repo = Path(__file__).resolve().parents[2]
 TOPOLOGIES = {
     "hh4b": dict(
         config=repo / "examples/hh4b/hh4b.yaml",
-        ref_config=REF / "configs/hcr/hh4b.yaml",
-        data=REF / "data/h5/hh4b_all.h5",
+        ref_config=FILES["hh4b_config"],
+        data=FILES["hh4b_data"],
         params=1508,
-        ckpt=REF / "models/hh4b_generic_check/model_fold0.pkl",
+        ckpt=FILES["hh4b_checkpoint"],
     ),
     "bbww": dict(
         config=repo / "examples/bbww/bbww.yaml",
-        # the eta-reflection configuration of the paper (configs/hcr/bbww.yaml has reflect_eta: false)
-        ref_config=REF / "configs/hcr/dscan/bbww_reflect_d8.yaml",
-        data=REF / "data/h5/bbww_all.h5",
+        # the eta-reflection configuration of the paper
+        ref_config=FILES["bbww_config"],
+        data=FILES["bbww_data"],
         params=3832,
-        # the paper's bbWW model (best-validation epoch, fold 0), trained with bbww_reflect_d8.yaml
-        ckpt=REF / "models/bbww_d8_e20bestreflect_r3_best/model_fold0.pkl",
+        # the paper's bbWW model (best-validation epoch, fold 0), trained with that configuration
+        ckpt=FILES["bbww_checkpoint"],
     ),
 }
 N_EVENTS = 4096
@@ -92,7 +109,7 @@ def _cfg(topology):
 def _models(topology, seed=0):
     cfg, ref_cfg = _cfg(topology)
     torch.manual_seed(seed)
-    ref = HCRGeneric(ref_parse(ref_cfg), device="cpu")
+    ref = RefNetwork(ref_parse(ref_cfg), device="cpu")
     torch.manual_seed(seed)
     new = CoReNet(parse_config(cfg), device="cpu")
     return ref, new
@@ -154,6 +171,8 @@ def test_example_config_matches_reference(topology):
     # training options after the defaults are filled in: an omitted key equal to its default passes
     new_t = dataclasses.asdict(parse_config(cfg).training)
     ref_t = dataclasses.asdict(ref_parse(ref_cfg).training)
+    # an option the reference does not have must be at its default, the reference network
+    assert new_t.pop("symmetric_pairs") is False
     assert new_t == ref_t, f"{topology}: training options {new_t} vs {ref_t}"
 
 
@@ -195,7 +214,7 @@ def test_loader_parity(topology):
 def test_eval_forward_parity(topology):
     """Frozen statistics and eval-mode outputs. Training-mode outputs, gradients and optimiser steps are
     not compared: CoReNet embeds all slots of one leaf role in one node in one call (they share the
-    ghost-batch statistics), the research code embedded every slot on its own;
+    ghost-batch statistics), the reference implementation embedded every slot on its own;
     tests/test_training_regression.py pins them instead."""
     ref_ds, new_ds, idx = _data(topology)
     ref, new = _models(topology, seed=3)
@@ -413,9 +432,10 @@ def test_primitives_parity():
 @pytest.mark.parametrize("topology", TOPOLOGIES)
 def test_trainer_parity(topology, tmp_path):
     import h5py
-    from hcr.train import train_generic as ref_train
 
     from corenet import train as new_train
+
+    ref_train = _ref("train")
 
     small = repo / f"examples/data/{topology}_small.h5"
     if not small.exists():
@@ -518,17 +538,13 @@ NAME_MAP = [
 
 
 def test_original_4b_network():
-    ck_path, data = (
-        REF / "models/hh4b_d8/model_fold0.pkl",
-        REF / "data/h5/hh4b_fold0_test.h5",
-    )
-    if not (ck_path.exists() and data.exists()):
+    ck_path, data = FILES.get("legacy_checkpoint"), FILES.get("legacy_data")
+    if not (ck_path and data and ck_path.exists() and data.exists()):
         pytest.skip("reference 4b checkpoint or test file not found")
-    from hcr.data.h5_dataset import H5HCRDataset
-    from hcr.models.HCR import HCR
+    LegacyDataset, LegacyNetwork = _ref("legacy_dataset"), _ref("legacy_network")
 
     ck = torch.load(ck_path, map_location="cpu", weights_only=False)
-    ref = HCR(
+    ref = LegacyNetwork(
         dijetFeatures=8,
         quadjetFeatures=8,
         ancillaryFeatures=("nSelJets", "HT"),
@@ -546,7 +562,7 @@ def test_original_4b_network():
         mapped[dst + k[len(src) :]] = v
     new = CoReNet(parse_config(_cfg("hh4b")[0]), device="cpu")
     new.load_state_dict(mapped, strict=True)
-    ds = H5HCRDataset(data, candidates="btag")
+    ds = LegacyDataset(data, candidates="btag")
     can, oth, anc = ds.can_jet[:256], ds.not_can_jet[:256], ds.ancillary[:256]
     x = {
         "b": torch.cat([can, torch.ones_like(can[:, :1])], dim=1),

@@ -1,7 +1,7 @@
 """Regression test of CoReNet's training-mode numerics against golden files (tests/golden/<case>.npz).
 
 All slots of one leaf role in one node are embedded in one call and share their ghost-batch statistics, so
-training-mode outputs, gradients and optimiser steps no longer match the research code bit for bit
+training-mode outputs, gradients and optimiser steps no longer match the reference implementation bit for bit
 (tests/reference compares eval mode only). This test pins them to the stored values of this code: the
 HH -> 4b and HH -> bbWW example configurations on 1,024 events of the shipped small example files, CPU,
 one thread. What is stored and the tolerance: tests/training_regression.py. After an intentional change of
