@@ -396,6 +396,26 @@ class CoReNet(nn.Module):
         self.head_main = GhostBatchNorm1d(
             self.d, features_out=self.nC, conv=True, name="out", device=device
         )
+        self._era_indices = [
+            idx
+            for idx, name in enumerate(spec.event)
+            if isinstance(name, str) and name.startswith("year_")
+        ]
+        if self._era_indices:
+            self.register_buffer(
+                "_era_indices_t",
+                torch.tensor(self._era_indices, dtype=torch.long),
+                persistent=False,
+            )
+            # Per-era additive logit bias at the event head so the classifier can represent
+            # arbitrary non-monotonic era class priors directly (and calibrate them during
+            # output-layer finetuning) without compressing era identity through the event bottleneck.
+            self.head_era = linear(
+                len(self._era_indices), self.nC, name="era out", bias=False
+            )
+            nn.init.zeros_(self.head_era.module.weight)
+        else:
+            self.head_era = None
         self.aux_heads = nn.ModuleDict()
         for o in spec.outputs[1:]:
             if o.hypothesis:
@@ -886,6 +906,13 @@ class CoReNet(nn.Module):
         if self.head_reduce is not None:
             e = NonLU(self.head_reduce(e))  # (n,d,1)
         logits = self.head_main(e).view(n, self.nC)
+        if self.head_era is not None:
+            era_oh = (
+                inputs["event"]
+                .view(n, self.dA)
+                .index_select(1, self._era_indices_t)
+            )
+            logits = logits + self.head_era(era_oh)
         heads = {}
         for o in self.spec.outputs[1:]:
             if o.hypothesis:
@@ -1029,9 +1056,9 @@ class CoReNet(nn.Module):
         ]
 
     def head_parameters(self) -> list[nn.Parameter]:
-        """The parameters of the output layers (head_reduce, head_main, aux_heads): those that stay trainable
+        """The parameters of the output layers (head_reduce, head_main, head_era, aux_heads): those that stay trainable
         after the freeze epoch with the default ``finetune_layers``."""
-        heads = [self.head_reduce, self.head_main, self.aux_heads]
+        heads = [self.head_reduce, self.head_main, self.head_era, self.aux_heads]
         return [p for m in heads if m is not None for p in m.parameters()]
 
     @torch.no_grad()
