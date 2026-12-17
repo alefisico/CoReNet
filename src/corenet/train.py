@@ -56,6 +56,7 @@ from .models.network import CoReNet
 
 HEAD_PREFIXES = (
     "head_main.",
+    "head_era.",
     "head_reduce.",
     "aux_heads.",
 )  # default finetune_layers: trainable after the freeze epoch
