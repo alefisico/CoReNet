@@ -19,7 +19,7 @@ def test_no_era_head_with_scalar_year():
 
 def test_era_head_with_onehot_years():
     cfg = hh4b_config()
-    cfg["event"] = ["xW", "nSelJets", "xbW", "year_UL16", "year_UL17", "year_UL18"]
+    cfg["event"] = ["nSelJets", "xW", "year_UL16", "year_UL17", "year_UL18"]
     spec = parse_config(cfg)
     model = CoReNet(spec, device="cpu")
 
@@ -34,10 +34,10 @@ def test_era_head_with_onehot_years():
     assert any(p is model.head_era.module.weight for p in heads)
 
     inputs = make_inputs(n=12, seed=0)
-    event = torch.zeros(12, 6)
-    event[:, :3] = inputs["event"][:, :3]
+    event = torch.zeros(12, 5)
+    event[:, :2] = inputs["event"][:, :2]
     for i in range(12):
-        event[i, 3 + (i % 3)] = 1.0
+        event[i, 2 + (i % 3)] = 1.0
     inputs["event"] = event
 
     model.eval()
@@ -50,7 +50,7 @@ def test_era_head_with_onehot_years():
         shifted_logits = model(inputs)["logits"]
 
     diff = shifted_logits - base_logits
-    era1_mask = event[:, 4] == 1.0
+    era1_mask = event[:, 3] == 1.0
     expected_shift = torch.tensor([0.5, -0.25, 0.75, -1.0])
     assert torch.allclose(
         diff[era1_mask], expected_shift.expand(int(era1_mask.sum()), -1), atol=1e-6
