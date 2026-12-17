@@ -45,13 +45,13 @@ def test_era_head_with_onehot_years():
         base_logits = model(inputs)["logits"].clone()
 
     # Setting a per-era weight shifts only that era's logits by the exact offset
+    expected_shift = torch.linspace(-0.5, 0.75, len(spec.classes))
     with torch.no_grad():
-        model.head_era.module.weight[:, 1] = torch.tensor([0.5, -0.25, 0.75, -1.0])
+        model.head_era.module.weight[:, 1] = expected_shift
         shifted_logits = model(inputs)["logits"]
 
     diff = shifted_logits - base_logits
     era1_mask = event[:, 3] == 1.0
-    expected_shift = torch.tensor([0.5, -0.25, 0.75, -1.0])
     assert torch.allclose(
         diff[era1_mask], expected_shift.expand(int(era1_mask.sum()), -1), atol=1e-6
     )
