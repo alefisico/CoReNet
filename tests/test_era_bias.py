@@ -52,8 +52,12 @@ def test_era_head_with_onehot_years():
     diff = shifted_logits - base_logits
     era1_mask = event[:, 4] == 1.0
     expected_shift = torch.tensor([0.5, -0.25, 0.75, -1.0])
-    assert torch.allclose(diff[era1_mask], expected_shift.expand(int(era1_mask.sum()), -1), atol=1e-6)
-    assert torch.allclose(diff[~era1_mask], torch.zeros_like(diff[~era1_mask]), atol=1e-6)
+    assert torch.allclose(
+        diff[era1_mask], expected_shift.expand(int(era1_mask.sum()), -1), atol=1e-6
+    )
+    assert torch.allclose(
+        diff[~era1_mask], torch.zeros_like(diff[~era1_mask]), atol=1e-6
+    )
 
     # Freezing keeps head_era trainable and gradients flow into it
     freeze_heads(model)

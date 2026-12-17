@@ -908,9 +908,7 @@ class CoReNet(nn.Module):
         logits = self.head_main(e).view(n, self.nC)
         if self.head_era is not None:
             era_oh = (
-                inputs["event"]
-                .view(n, self.dA)
-                .index_select(1, self._era_indices_t)
+                inputs["event"].view(n, self.dA).index_select(1, self._era_indices_t)
             )
             logits = logits + self.head_era(era_oh)
         heads = {}
