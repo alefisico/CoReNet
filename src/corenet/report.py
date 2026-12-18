@@ -1397,7 +1397,15 @@ class Report:
             e[3].append(w)
 
         def event_name(name):
-            return f"log({name} - {spec.min_jets - 1})" if "nSelJets" in name else name
+            mj = spec.min_jets_for(name)
+            if mj is None:
+                return name
+            offset = mj - 1
+            if offset == 0:
+                return f"log({name})"
+            if offset < 0:
+                return f"log({name} + {-offset})"
+            return f"log({name} - {offset})"
 
         with torch.no_grad():
             for start in range(0, len(idx), chunk):

@@ -254,16 +254,66 @@ def test_relations_and_single_object_children():
 
 
 def test_min_jets():
-    """min_jets (optional, default 4) sets the nSelJets offset; rejected unless an integer >= 2."""
-    assert parse_config(copy.deepcopy(HH4B)).min_jets == 4
+    """min_jets (optional, default 4) sets the multiplicity log offset: int >= 0 or {feature: int >= 0}."""
+    s_default = parse_config(copy.deepcopy(HH4B))
+    assert s_default.min_jets == 4
+    assert s_default.min_jets_for("nSelJets") == 4
+    assert s_default.min_jets_for("xW") is None
+
+    for val in (0, 1, 2):
+        c = copy.deepcopy(HH4B)
+        c["min_jets"] = val
+        s = parse_config(c)
+        assert s.min_jets == val
+        assert s.min_jets_for("nSelJets") == val
+
     c = copy.deepcopy(HH4B)
-    c["min_jets"] = 2
-    assert parse_config(c).min_jets == 2
-    for bad in (1, 0, "4", True, 4.0):
+    c["min_jets"] = {"nSelJets": 4, "nSelJets_lowpt": 1, "nBtags": 0}
+    s = parse_config(c)
+    assert s.min_jets_for("nSelJets") == 4
+    assert s.min_jets_for("nSelJets_lowpt") == 1
+    assert s.min_jets_for("nBtags") == 0
+    assert s.min_jets_for("xW") is None
+
+    for bad in (-1, "4", True, 4.0, {"nSelJets": -1}, {"nSelJets": True}, {1: 4}):
         c = copy.deepcopy(HH4B)
         c["min_jets"] = bad
         with pytest.raises(ConfigError):
             parse_config(c)
+
+
+def test_min_jets_prepare_transform():
+    """CoReNet._prepare applies log(x - (min_jets - 1)) for int and per-feature dict min_jets."""
+    import torch
+
+    from corenet import CoReNet
+
+    c = copy.deepcopy(HH4B)
+    c["event"] = ["nSelJets", "nSelJets_lowpt", "nExtra", "xW"]
+    c["min_jets"] = {"nSelJets": 4, "nSelJets_lowpt": 1, "nExtra": 0}
+    spec = parse_config(c)
+    model = CoReNet(spec)
+
+    n = 4
+    inputs = {
+        "b": torch.cat([torch.full((n, 4, 4), 50.0), torch.ones(n, 1, 4)], dim=1),
+        "other": torch.cat([torch.full((n, 4, 8), 30.0), torch.ones(n, 1, 8)], dim=1),
+        "event": torch.tensor(
+            [
+                [4.0, 1.0, 0.0, 2.5],
+                [5.0, 2.0, 1.0, -1.0],
+                [6.0, 3.0, 2.0, 0.0],
+                [7.0, 4.0, 3.0, 1.5],
+            ]
+        ),
+    }
+    prep = model._prepare(inputs)
+    ev = prep["event"].squeeze(-1)
+    assert torch.isfinite(ev).all()
+    assert torch.allclose(ev[:, 0], torch.log(inputs["event"][:, 0] - 3.0))
+    assert torch.allclose(ev[:, 1], torch.log(inputs["event"][:, 1]))
+    assert torch.allclose(ev[:, 2], torch.log(inputs["event"][:, 2] + 1.0))
+    assert torch.allclose(ev[:, 3], inputs["event"][:, 3])
 
 
 def test_tth_example_parses():
