@@ -331,9 +331,10 @@ def check_data(
         for name in spec.event:
             kind, where = loader.event_source(spec, name)
             if kind == "computed":
+                mj = spec.min_jets_for(name)
                 note = (
-                    f" and enters as log({name} - {spec.min_jets - 1}) (min_jets {spec.min_jets})"
-                    if "nSelJets" in name
+                    f" and enters as log({name} - {mj - 1}) (min_jets {mj})"
+                    if mj is not None
                     else ""
                 )
                 report.ok(

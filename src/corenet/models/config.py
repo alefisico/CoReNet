@@ -153,7 +153,9 @@ class NetworkSpec:
     owner: dict[str, str] = field(
         default_factory=dict
     )  # node -> hypothesis in which it is declared
-    min_jets: int = 4  # minimum jet multiplicity of the selection: nSelJets enters as log(nSelJets - (min_jets - 1))
+    min_jets: int | dict[str, int] = (
+        4  # minimum multiplicity of the selection: enters as log(x - (min_jets - 1))
+    )
     labels: list[str] | None = (
         None  # ``labels:``: the class names in label order (None: rest + outputs)
     )
@@ -165,6 +167,17 @@ class NetworkSpec:
         if self.labels is not None:
             return list(self.labels)
         return ["rest"] + [o.name for o in self.outputs]
+
+    def min_jets_for(self, name: str) -> int | None:
+        """Minimum multiplicity for event scalar ``name`` (enters as ``log(x - (m - 1))``), or None if raw.
+
+        When ``min_jets`` is an int, applies to event scalars containing ``nSelJets`` (e.g. 4 -> ``log(x - 3)``,
+        1 -> ``log(x)``, 0 -> ``log(x + 1)``). When ``min_jets`` is a mapping ``{feature: m}``, applies to each
+        listed event scalar.
+        """
+        if isinstance(self.min_jets, dict):
+            return self.min_jets.get(name)
+        return self.min_jets if "nSelJets" in name else None
 
     @property
     def main_class(self) -> int:
@@ -428,9 +441,18 @@ def parse_config(cfg: dict) -> NetworkSpec:
 
     event = _str_list(cfg.get("event", []) or [], "event")
     min_jets = cfg.get("min_jets", 4)
-    if isinstance(min_jets, bool) or not isinstance(min_jets, int) or min_jets < 2:
+    if isinstance(min_jets, dict):
+        parsed_min_jets: dict[str, int] = {}
+        for k, v in min_jets.items():
+            if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ConfigError(
+                    f"min_jets mapping entries must be str -> int >= 0, got {k!r}: {v!r}"
+                )
+            parsed_min_jets[k] = v
+        min_jets = parsed_min_jets
+    elif isinstance(min_jets, bool) or not isinstance(min_jets, int) or min_jets < 0:
         raise ConfigError(
-            f"min_jets must be an integer >= 2 (the minimum jet multiplicity of the selection), got {min_jets!r}"
+            f"min_jets must be an integer >= 0 or a {{feature: int >= 0}} mapping, got {min_jets!r}"
         )
 
     # hypotheses ---------------------------------------------------------------------------

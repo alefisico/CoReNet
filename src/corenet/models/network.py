@@ -570,11 +570,12 @@ class CoReNet(nn.Module):
         if self.dA:
             a = inputs["event"].view(n, self.dA, 1)
             for idx, name in enumerate(self.spec.event):
-                if "nSelJets" in name:
+                mj = self.spec.min_jets_for(name)
+                if mj is not None:
                     a = torch.cat(
                         [
                             a[:, :idx],
-                            torch.log(a[:, idx : idx + 1] - (self.spec.min_jets - 1)),
+                            torch.log(a[:, idx : idx + 1] - (mj - 1)),
                             a[:, idx + 1 :],
                         ],
                         dim=1,
