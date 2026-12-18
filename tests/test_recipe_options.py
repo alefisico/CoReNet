@@ -317,3 +317,147 @@ def test_masked_classes_config() -> None:
                 cfg,
                 spec,
             )
+
+
+# ----------------------------------------------------------------- precision / cuda_graph / average / resume
+def test_hcr_port_recipe_config() -> None:
+    """Config and CLI resolution + validation for precision, cuda_graph_max_bs, and weight averaging."""
+    cfg = yaml.safe_load(HH4B.read_text())
+    cfg["trainer"] = {
+        "precision": "bf16",
+        "cuda_graph_max_bs": 2048,
+        "average": "swa",
+        "average_start": 1,
+        "average_end": 3,
+        "ema_decay": 0.99,
+    }
+    args = train.build_parser().parse_args(["--config", "x", "--input", "y"])
+    r = train.resolve_recipe(args, cfg)
+    assert r.precision == "bf16"
+    assert r.cuda_graph_max_bs == 2048
+    assert r.average == "swa"
+    assert (r.average_start, r.average_end, r.ema_decay) == (1, 3, 0.99)
+
+    args = train.build_parser().parse_args(
+        [
+            "--config",
+            "x",
+            "--input",
+            "y",
+            "--precision",
+            "fp32",
+            "--cuda-graph-max-bs",
+            "0",
+            "--average",
+            "ema",
+        ]
+    )
+    r = train.resolve_recipe(args, cfg)
+    assert r.precision == ""
+    assert r.cuda_graph_max_bs == 0
+    assert r.average == "ema"
+
+    for bad, message in [
+        ({"precision": "fp8"}, "trainer.precision must be"),
+        ({"cuda_graph_max_bs": -1}, "cuda_graph_max_bs must be an integer >= 0"),
+        ({"average": "median"}, "average must be"),
+        ({"average_start": -1}, "average_start must be an integer >= 0"),
+        ({"average_end": -1}, "average_end must be an integer >= 0"),
+        ({"ema_decay": 1.0}, "ema_decay must be a number in"),
+        ({"ema_decay": 0.0}, "ema_decay must be a number in"),
+    ]:
+        cfg["trainer"] = bad
+        with pytest.raises(ConfigError, match=message):
+            train.resolve_recipe(
+                train.build_parser().parse_args(["--config", "x", "--input", "y"]), cfg
+            )
+
+
+def test_weight_average_swa_and_ema() -> None:
+    """_WeightAverage computes exact SWA / EMA averages and swaps them into the model at average_end."""
+    p = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
+    mod = torch.nn.Module()
+    mod.p = p
+
+    swa = train._WeightAverage("swa", start=1, end=2, decay=0.999, params=[p])
+    assert not swa.on_epoch_end(0)
+    with torch.no_grad():
+        p.copy_(torch.tensor([2.0, 4.0]))
+    assert not swa.on_epoch_end(1)
+    with torch.no_grad():
+        p.copy_(torch.tensor([4.0, 8.0]))
+    assert swa.on_epoch_end(2)
+    assert torch.allclose(p, torch.tensor([3.0, 6.0]))
+    assert not swa.on_epoch_end(3)  # already swapped
+
+    p2 = torch.nn.Parameter(torch.tensor([0.0]))
+    ema = train._WeightAverage("ema", start=0, end=1, decay=0.5, params=[p2])
+    with torch.no_grad():
+        p2.fill_(2.0)
+    ema.on_step(0)  # avg = 2.0
+    with torch.no_grad():
+        p2.fill_(4.0)
+    ema.on_step(0)  # avg = 0.5 * 2 + 0.5 * 4 = 3.0
+    assert not ema.on_epoch_end(0)
+    assert ema.on_epoch_end(1)
+    assert torch.allclose(p2, torch.tensor([3.0]))
+
+    args = train.build_parser().parse_args(
+        [
+            "--config",
+            "x",
+            "--input",
+            "y",
+            "--average",
+            "swa",
+            "--average-start",
+            "3",
+            "--average-end",
+            "1",
+        ]
+    )
+    train.resolve_recipe(args, yaml.safe_load(HH4B.read_text()))
+    with pytest.raises(ConfigError, match="average window"):
+        train._WeightAverage.from_args(args, mod)
+
+
+def test_swa_ema_and_resume_cpu(tmp_path: Path) -> None:
+    """End-to-end CPU training with SWA, EMA, and --save-every-epoch + --resume."""
+    data = write_synthetic(tmp_path / "hh4b.h5", "hh4b")
+    h_swa = _train(
+        data,
+        tmp_path / "swa",
+        "--average",
+        "swa",
+        "--average-start",
+        "1",
+        "--average-end",
+        "2",
+        epochs=3,
+    )
+    assert h_swa["recipe"]["average"] == "swa"
+    assert len(h_swa["history"]) == 3
+
+    h_ema = _train(
+        data,
+        tmp_path / "ema",
+        "--average",
+        "ema",
+        "--average-start",
+        "0",
+        "--average-end",
+        "2",
+        "--ema-decay",
+        "0.95",
+        epochs=3,
+    )
+    assert h_ema["recipe"]["average"] == "ema"
+    assert len(h_ema["history"]) == 3
+
+    # Train 2 epochs with --save-every-epoch, then resume to 3 epochs
+    rdir = tmp_path / "resume"
+    _train(data, rdir, "--save-every-epoch", epochs=2)
+    assert (rdir / "model_fold0_epoch01.pkl").exists()
+    h_res = _train(data, rdir, "--resume", epochs=3)
+    assert len(h_res["history"]) == 3
+    assert [e["epoch"] for e in h_res["history"]] == [0, 1, 2]

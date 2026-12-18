@@ -42,6 +42,12 @@ Changing one of these gives a different network: validate the file with `corenet
 | `seed` | `--seed` | 42 | random seed; fold `k` uses `seed + k` |
 | `early_stop_patience` | `--early-stop-patience` | 0 | stop when the validation AUC (on the `--exclude-folds` fold) has not improved for this many epochs, and keep the weights of the best epoch; 0 trains every epoch. The validation fold must differ from the held-out fold and hold events of the main class (the class of the first output; class 1 without `labels:`) and of another class, otherwise the run stops with an error |
 | `rest_order` | `--rest-order` | `pt` | order of the jets taken by a `rest` line: `pt`, or `selector` to keep the order of the previous candidate line on the same collection (e.g. `b: jets btag 4`) |
+| `precision` | `--precision` | `fp32` (off) | mixed-precision mode on CUDA: `fp32` (exact fp32), `bf16`, or `fp16` (with `GradScaler`); `updateMeanStd`/`initMeanStd` always stay in fp32 |
+| `cuda_graph_max_bs` | `--cuda-graph-max-bs` | 4096 | capture forward + backward + optimizer step into a CUDA Graph for CUDA training epochs with `batch_size <= cuda_graph_max_bs` (0 disables; falls back to eager automatically if unsupported) |
+| `average` | `--average` | off | weight averaging over an epoch window: `swa` (uniform epoch-end mean) or `ema` (per-step exponential moving average); only parameters are averaged |
+| `average_start` | `--average-start` | 0 | first 0-based epoch of the weight-averaging window |
+| `average_end` | `--average-end` | `epochs - 1` | last 0-based epoch of the weight-averaging window, after which averaged weights replace the live weights |
+| `ema_decay` | `--ema-decay` | 0.999 | per-step decay factor for `average: ema` |
 
 `masked_classes` serves a training with a blinded region. Example: a classifier of the classes
 `d3`, `d4` and `ttbar` is trained with the 4-tag data of the signal region left out of the file. The
@@ -63,8 +69,7 @@ Other flags of `corenet-train`: `--config`, `--input`, `--output-dir`, `--fold` 
 for every fold in turn), `--exclude-folds` (validation folds; `next` = the fold `(k + 1) % n_folds` of
 the held-out fold `k`), `--n-folds K` (fold = `squares(event) % K` from `EVENT/event` instead of the
 `EVENT/fold` column, [Dataset.md](./Dataset.md)), `--fold-seed` (seed of that rule, default 0, the seed
-of the example files), `--save-every-epoch` (also save `model_fold{k}_epoch{e}.pkl` after every epoch)
-and `--device`.
+of the example files), `--save-every-epoch` (also save `model_fold{k}_epoch{e}.pkl` with optimizer/scheduler state after every epoch), `--resume [PATH]` (resume from a saved epoch checkpoint, or auto-pick the latest `model_fold{k}_epoch*.pkl` in `--output-dir` when no path is given) and `--device`.
 
 ## Fixed in code
 
