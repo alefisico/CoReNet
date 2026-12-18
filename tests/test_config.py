@@ -285,6 +285,7 @@ def test_min_jets():
 def test_min_jets_prepare_transform():
     """CoReNet._prepare applies log(x - (min_jets - 1)) for int and per-feature dict min_jets."""
     import torch
+
     from corenet import CoReNet
 
     c = copy.deepcopy(HH4B)
