@@ -66,8 +66,12 @@ class Batches:
                 mask[rows, self.classes.index(c)] = True
         return mask
 
-    def slice(self, idx: np.ndarray) -> dict[str, torch.Tensor]:
-        sel = torch.as_tensor(idx, device=self.device)
+    def slice(self, idx: np.ndarray | torch.Tensor) -> dict[str, torch.Tensor]:
+        sel = (
+            idx
+            if isinstance(idx, torch.Tensor) and idx.device == self.device
+            else torch.as_tensor(idx, device=self.device)
+        )
         return {k: v[sel] for k, v in self.inputs.items()}
 
     def iter(
@@ -83,11 +87,12 @@ class Batches:
             if shuffle
             else idx
         )
+        order_dev = torch.as_tensor(order, device=self.device)
         for start in range(0, len(order), bs):
-            chunk = order[start : start + bs]
-            if drop_last and len(chunk) < bs:
+            sel = order_dev[start : start + bs]
+            if drop_last and len(sel) < bs:
                 return
-            yield chunk, self.slice(chunk)
+            yield sel, self.slice(sel)
 
 
 @torch.no_grad()

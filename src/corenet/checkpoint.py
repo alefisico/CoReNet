@@ -42,20 +42,25 @@ def fold_rule_of(metadata: dict) -> tuple[int | None, int]:
 
 
 def save_checkpoint(
-    path, model: CoReNet, config: dict, config_path, metadata: dict
+    path,
+    model: CoReNet,
+    config: dict,
+    config_path,
+    metadata: dict,
+    training_state: dict | None = None,
 ) -> Path:
     path = Path(path)
-    torch.save(
-        {
-            "model": model.state_dict(),
-            "config": config,
-            "config_path": str(Path(config_path).resolve()),
-            "classes": model.spec.classes,
-            "metadata": metadata,
-            "format": CHECKPOINT_FORMAT,
-        },
-        path,
-    )
+    payload = {
+        "model": model.state_dict(),
+        "config": config,
+        "config_path": str(Path(config_path).resolve()),
+        "classes": model.spec.classes,
+        "metadata": metadata,
+        "format": CHECKPOINT_FORMAT,
+    }
+    if training_state is not None:
+        payload["training_state"] = training_state
+    torch.save(payload, path)
     return path
 
 

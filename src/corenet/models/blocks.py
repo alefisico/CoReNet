@@ -63,6 +63,7 @@ class GhostBatchNorm1d(nn.Module):
         # reads a value back from the device; they follow setGhostBatches and every load_state_dict
         self._n_ghost = number_of_ghost_batches * nAveraging
         self._ghost_batch_size = ghost_batch_size
+        self._eta_float = float(eta)
         self.conv = False
         self.gamma = None
         self.bias = None
@@ -136,6 +137,7 @@ class GhostBatchNorm1d(nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
         self._n_ghost = int(self.nGhostBatches)
         self._ghost_batch_size = int(self.ghost_batch_size)
+        self._eta_float = float(self.eta)
 
     def forward(self, x, mask=None):
         batch_size = x.shape[0]
@@ -191,8 +193,9 @@ class GhostBatchNorm1d(nn.Module):
                 bm = gbm.detach().mean(dim=0, keepdim=True)
                 bs = gbs.detach().mean(dim=0, keepdim=True)
                 if self.initialized:
-                    self.m.copy_(self.eta * self.m + (self.one - self.eta) * bm)
-                    self.s.copy_(self.eta * self.s + (self.one - self.eta) * bs)
+                    eta = self._eta_float
+                    self.m.mul_(eta).add_(bm, alpha=1.0 - eta)
+                    self.s.mul_(eta).add_(bs, alpha=1.0 - eta)
                 else:
                     self.m.copy_(bm)
                     self.s.copy_(bs)

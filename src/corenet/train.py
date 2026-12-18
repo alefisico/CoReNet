@@ -38,8 +38,10 @@ For each held-out fold k this writes, in ``--output-dir``:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
+import re
 import time
 from pathlib import Path
 
@@ -81,7 +83,126 @@ RECIPE_DEFAULTS = {
     "finetune_batch_size": None,
     "finetune_reset_optimizer": False,
     "masked_classes": {},
+    "precision": "",
+    "cuda_graph_max_bs": 4096,
+    "average": None,
+    "average_start": None,
+    "average_end": None,
+    "ema_decay": 0.999,
 }
+
+
+class _WeightAverage:
+    """Average of model weights over an epoch window, swapped into the model at the end.
+
+    ``mode``: ``"swa"`` (uniform mean at the end of each epoch in ``[start, end]``) or
+    ``"ema"`` (exponential moving average updated after every optimizer step).
+    Epoch indices ``start`` and ``end`` are 0-based (matching ``freeze_epoch`` and ``lr_milestones``).
+    Only parameters are averaged; buffers (such as frozen input statistics) are left untouched.
+    """
+
+    def __init__(self, mode: str, start: int, end: int, decay: float, params: list):
+        self.mode, self.start, self.end, self.decay = mode, start, end, decay
+        self.params = params
+        self.avg: list[torch.Tensor] | None = None
+        self.n = 0
+        self.swapped = False
+
+    @classmethod
+    def from_args(cls, args, model: torch.nn.Module):
+        mode = args.average
+        if not mode:
+            return None
+        mode = str(mode).lower()
+        start = 0 if args.average_start is None else int(args.average_start)
+        end = (args.epochs - 1) if args.average_end is None else int(args.average_end)
+        if end < start:
+            raise ConfigError(
+                f"trainer.average window [{start}, {end}] is empty (average_end < average_start)"
+            )
+        return cls(mode, start, end, float(args.ema_decay), list(model.parameters()))
+
+    def __repr__(self) -> str:
+        extra = f", decay {self.decay}" if self.mode == "ema" else ""
+        return f"{self.mode} over epochs {self.start}-{self.end}{extra}"
+
+    @torch.no_grad()
+    def _take(self):
+        self.avg = [p.detach().clone() for p in self.params]
+        self.n = 1
+
+    @torch.no_grad()
+    def on_step(self, epoch: int):
+        """After every optimizer step of ``epoch`` (EMA)."""
+        if self.mode != "ema" or self.swapped or not (self.start <= epoch <= self.end):
+            return
+        if self.avg is None:
+            self._take()
+            return
+        for a, p in zip(self.avg, self.params):
+            a.mul_(self.decay).add_(p.detach(), alpha=1.0 - self.decay)
+        self.n += 1
+
+    @torch.no_grad()
+    def on_epoch_end(self, epoch: int) -> bool:
+        """After optimization of ``epoch``, before validation. Returns True when the average was
+        just swapped into the model."""
+        if self.swapped:
+            return False
+        if self.mode == "swa" and self.start <= epoch <= self.end:
+            if self.avg is None:
+                self._take()
+            else:
+                self.n += 1
+                for a, p in zip(self.avg, self.params):
+                    a.add_(p.detach() - a, alpha=1.0 / self.n)
+        if epoch >= self.end and self.avg is not None:
+            for a, p in zip(self.avg, self.params):
+                p.copy_(a)
+            self.swapped = True
+            return True
+        return False
+
+    def state_dict(self) -> dict:
+        return {
+            "avg": None if self.avg is None else [a.detach().cpu() for a in self.avg],
+            "n": self.n,
+            "swapped": self.swapped,
+        }
+
+    def load_state_dict(self, state: dict | None):
+        if not state:
+            return
+        avg = state.get("avg")
+        self.avg = (
+            None if avg is None else [a.to(p.device) for a, p in zip(avg, self.params)]
+        )
+        self.n = int(state.get("n", 0))
+        self.swapped = bool(state.get("swapped", False))
+
+
+def _normalize_precision(value: str | None) -> str:
+    v = (value or "").strip().lower()
+    if v in ("", "fp32", "none", "off"):
+        return ""
+    if v in ("fp16", "bf16"):
+        return v
+    raise ConfigError(
+        f"trainer.precision must be '', 'fp32', 'bf16', or 'fp16', got {value!r}"
+    )
+
+
+def _find_latest_resume_checkpoint(out_dir: Path, fold: int) -> Path | None:
+    pattern = re.compile(rf"^model_fold{fold}_epoch(\d+)\.pkl$")
+    candidates = []
+    if out_dir.is_dir():
+        for p in out_dir.iterdir():
+            m = pattern.match(p.name)
+            if m:
+                candidates.append((int(m.group(1)), p))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda t: t[0])[1]
 
 
 def batch_schedule(epoch: int, bs_init: int) -> tuple[int, int]:
@@ -161,9 +282,9 @@ def freeze_heads(model: CoReNet, prefixes=HEAD_PREFIXES) -> int:
 def _reset_optimizer(model: torch.nn.Module, lr: float, milestones, gamma: float):
     """(optimizer, scheduler) of a fresh fine-tuning stage: a new Adam over the trainable parameters at
     learning rate ``lr`` and a new MultiStepLR whose milestones count from the reset."""
-    optimizer = torch.optim.Adam(
-        [p for p in model.parameters() if p.requires_grad], lr=lr
-    )
+    params = [p for p in model.parameters() if p.requires_grad]
+    is_cuda = bool(params) and params[0].is_cuda
+    optimizer = torch.optim.Adam(params, lr=lr, capturable=is_cuda)
     scheduler = torch.optim.lr_scheduler.MultiStepLR(
         optimizer, milestones=list(milestones), gamma=gamma
     )  # milestones counted from the reset, as a fresh stage would
@@ -320,15 +441,16 @@ def loss_of_batch(
     ``class_mask``: classes removed from the softmax per event (``masked_cross_entropy``)."""
     out = model(batch)
     w_sum = w.sum()
+    safe_w_sum = w_sum.clamp(min=1e-12)
     logits = out["logits"]
-    loss = (masked_cross_entropy(logits, label, class_mask) * w).sum() / w_sum
+    loss = (masked_cross_entropy(logits, label, class_mask) * w).sum() / safe_w_sum
     for name, cls in aux.items():
         target = (label == cls).to(out["heads"][name].dtype)
         bce = F.binary_cross_entropy_with_logits(
             out["heads"][name], target, reduction="none"
         )
-        loss = loss + head_weights.get(name, 1.0) * (bce * w).sum() / w_sum
-    return loss
+        loss = loss + head_weights.get(name, 1.0) * (bce * w).sum() / safe_w_sum
+    return torch.where(w_sum > 0, loss, torch.zeros_like(loss))
 
 
 def train_fold(
@@ -387,10 +509,23 @@ def train_fold(
             model.updateMeanStd(batch)
     model.initMeanStd()
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.Adam(
+        model.parameters(), lr=args.lr, capturable=(device.type == "cuda")
+    )
     scheduler = torch.optim.lr_scheduler.MultiStepLR(
         optimizer, milestones=list(args.lr_milestones), gamma=args.lr_gamma
     )
+    amp_dtype = (
+        torch.bfloat16
+        if args.precision == "bf16" and device.type == "cuda"
+        else torch.float16
+        if args.precision == "fp16" and device.type == "cuda"
+        else None
+    )
+    scaler = torch.amp.GradScaler(
+        "cuda", enabled=(args.precision == "fp16" and device.type == "cuda")
+    )
+    average = _WeightAverage.from_args(args, model)
     t0 = time.time()
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -419,7 +554,60 @@ def train_fold(
         0,
         False,
     )  # early stopping state
-    for epoch in range(args.epochs):
+    start_epoch = 0
+    resume_arg = getattr(args, "resume", None)
+    if resume_arg:
+        resume_path = (
+            _find_latest_resume_checkpoint(out_dir, fold)
+            if resume_arg == "auto"
+            else Path(resume_arg)
+        )
+        if resume_path is not None and resume_path.exists():
+            ckpt_data = torch.load(resume_path, map_location=device, weights_only=False)
+            model.load_state_dict(ckpt_data["model"], strict=True)
+            ckpt_epoch = int(ckpt_data.get("metadata", {}).get("epoch", -1))
+            start_epoch = ckpt_epoch + 1
+            tstate = ckpt_data.get("training_state") or {}
+            if start_epoch > args.freeze_epoch:
+                if args.finetune_layers:
+                    n_trainable = freeze_heads(model, args.finetune_layers)
+                else:
+                    n_trainable = count_trainable(model)
+                if args.finetune_reset_optimizer:
+                    lr_now = (
+                        args.finetune_lr if args.finetune_lr is not None else args.lr
+                    )
+                    optimizer, scheduler = _reset_optimizer(
+                        model, lr_now, args.lr_milestones, args.lr_gamma
+                    )
+            if "optimizer" in tstate:
+                optimizer.load_state_dict(tstate["optimizer"])
+            if "scheduler" in tstate:
+                scheduler.load_state_dict(tstate["scheduler"])
+            if "scaler" in tstate and scaler.is_enabled():
+                scaler.load_state_dict(tstate["scaler"])
+            if average is not None and "average" in tstate:
+                average.load_state_dict(tstate["average"])
+            if "history" in tstate:
+                history = list(tstate["history"])
+            best_auc = tstate.get("best_auc", best_auc)
+            best_epoch = tstate.get("best_epoch", best_epoch)
+            if tstate.get("best_state") is not None:
+                best_state = {k: v.to(device) for k, v in tstate["best_state"].items()}
+            bad = int(tstate.get("bad", 0))
+            logging.info(
+                f"fold {fold}: resumed from {resume_path} (epoch {ckpt_epoch} -> starting at epoch {start_epoch})"
+            )
+        elif resume_arg != "auto":
+            raise FileNotFoundError(f"--resume checkpoint not found: {resume_path}")
+
+    def _autocast():
+        if amp_dtype is not None:
+            return torch.amp.autocast("cuda", dtype=amp_dtype)
+        return contextlib.nullcontext()
+
+    epoch = max(start_epoch - 1, 0)
+    for epoch in range(start_epoch, args.epochs):
         bs, n_gb = (
             finetune_batch(epoch, args.batch_size_init, args.finetune_batch_size)
             if epoch >= args.freeze_epoch
@@ -455,29 +643,155 @@ def train_fold(
                 + (", optimizer reset" if args.finetune_reset_optimizer else "")
             )
         model.train()
-        loss_sum, w_sum = 0.0, 0.0
-        for chunk, batch in data.iter(train_idx, bs, shuffle=True, drop_last=True):
-            sel = torch.as_tensor(chunk, device=device)
+        n_batches = len(train_idx) // bs
+        use_cg = (
+            device.type == "cuda"
+            and args.cuda_graph_max_bs > 0
+            and bs <= args.cuda_graph_max_bs
+            and n_batches > 5
+            and not scaler.is_enabled()
+            and (average is None or average.mode != "ema")
+        )
+        cg_graph = None
+        cg_stream = None
+        static_batch = None
+        static_label = None
+        static_w = None
+        static_mask = None
+        static_loss = None
+        cg_warmup = 3
+        if use_cg:
+            cg_stream = torch.cuda.Stream(device=device)
+            cg_stream.wait_stream(torch.cuda.current_stream(device=device))
+
+        loss_acc = torch.zeros((), device=device, dtype=torch.float64)
+        w_acc = torch.zeros((), device=device, dtype=torch.float64)
+        for i, (sel, batch) in enumerate(
+            data.iter(train_idx, bs, shuffle=True, drop_last=True)
+        ):
             w = w_dev[sel].clamp(min=0)
-            if w.sum() <= 0:
-                continue
+            label_b = data.labels[sel]
             class_mask = data.class_mask(sel, args.masked_classes, n_classes)
-            loss = loss_of_batch(
-                model, batch, data.labels[sel], w, aux, head_weights, class_mask
+
+            if use_cg and i < cg_warmup:
+                try:
+                    with torch.cuda.stream(cg_stream):
+                        optimizer.zero_grad(set_to_none=True)
+                        with _autocast():
+                            loss = loss_of_batch(
+                                model, batch, label_b, w, aux, head_weights, class_mask
+                            )
+                        loss.backward()
+                        optimizer.step()
+                        ws = w.sum()
+                        loss_acc += loss.detach().to(torch.float64) * ws.to(
+                            torch.float64
+                        )
+                        w_acc += ws.to(torch.float64)
+                    if i == cg_warmup - 1:
+                        torch.cuda.current_stream(device=device).wait_stream(cg_stream)
+                except Exception as e:
+                    logging.warning(
+                        f"CUDA Graph warmup failed ({e}); falling back to eager."
+                    )
+                    torch.cuda.current_stream(device=device).wait_stream(cg_stream)
+                    use_cg = False
+                continue
+
+            if use_cg and i == cg_warmup:
+                try:
+                    static_batch = {k: v.clone() for k, v in batch.items()}
+                    static_label = label_b.clone()
+                    static_w = w.clone()
+                    static_mask = None if class_mask is None else class_mask.clone()
+                    cg_graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(cg_graph):
+                        optimizer.zero_grad(set_to_none=True)
+                        with _autocast():
+                            static_loss = loss_of_batch(
+                                model,
+                                static_batch,
+                                static_label,
+                                static_w,
+                                aux,
+                                head_weights,
+                                static_mask,
+                            )
+                        static_loss.backward()
+                        optimizer.step()
+                    cg_graph.replay()
+                    ws = static_w.sum()
+                    loss_acc += static_loss.detach().to(torch.float64) * ws.to(
+                        torch.float64
+                    )
+                    w_acc += ws.to(torch.float64)
+                    logging.info(
+                        f"fold {fold}: epoch {epoch:02d} using CUDA Graph (bs={bs})"
+                    )
+                    continue
+                except Exception as e:
+                    logging.warning(
+                        f"CUDA Graph capture failed ({e}); falling back to eager."
+                    )
+                    use_cg = False
+                    cg_graph = None
+                    static_batch = None
+                    static_label = None
+                    static_w = None
+                    static_mask = None
+                    static_loss = None
+
+            if use_cg and cg_graph is not None:
+                for k, v in batch.items():
+                    static_batch[k].copy_(v, non_blocking=True)
+                static_label.copy_(label_b, non_blocking=True)
+                static_w.copy_(w, non_blocking=True)
+                if static_mask is not None and class_mask is not None:
+                    static_mask.copy_(class_mask, non_blocking=True)
+                cg_graph.replay()
+                ws = static_w.sum()
+                loss_acc += static_loss.detach().to(torch.float64) * ws.to(
+                    torch.float64
+                )
+                w_acc += ws.to(torch.float64)
+                continue
+
+            optimizer.zero_grad(set_to_none=True)
+            with _autocast():
+                loss = loss_of_batch(
+                    model, batch, label_b, w, aux, head_weights, class_mask
+                )
+            if scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                optimizer.step()
+            if average is not None:
+                average.on_step(epoch)
+            ws = w.sum()
+            loss_acc += loss.detach().to(torch.float64) * ws.to(torch.float64)
+            w_acc += ws.to(torch.float64)
+
+        if cg_graph is not None:
+            torch.cuda.synchronize(device=device)
+            del (
+                cg_graph,
+                static_batch,
+                static_label,
+                static_w,
+                static_mask,
+                static_loss,
+                cg_stream,
             )
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            loss_sum += loss.item() * w.sum().item()
-            w_sum += w.sum().item()
+        loss_sum = float(loss_acc.item())
+        w_sum = float(w_acc.item())
         scheduler.step()
-        if args.save_every_epoch:
-            save_checkpoint(
-                out_dir / f"model_fold{fold}_epoch{epoch:02d}.pkl",
-                model,
-                config,
-                args.config,
-                metadata(epoch),
+        if average is not None and average.on_epoch_end(epoch):
+            logging.info(
+                f"fold {fold}: epoch {epoch:02d}: averaged weights ({average}, {average.n} "
+                f"{'snapshots' if average.mode == 'swa' else 'steps'}) swapped into the model"
             )
         entry = {
             "epoch": epoch,
@@ -494,6 +808,30 @@ def train_fold(
             )
             model.setGhostBatches(n_gb)  # predict() set them to 0
         history.append(entry)
+        if args.save_every_epoch:
+            tstate = {
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "scaler": scaler.state_dict() if scaler.is_enabled() else None,
+                "average": average.state_dict() if average is not None else None,
+                "history": history,
+                "best_auc": best_auc,
+                "best_epoch": best_epoch,
+                "best_state": (
+                    None
+                    if best_state is None
+                    else {k: v.detach().cpu() for k, v in best_state.items()}
+                ),
+                "bad": bad,
+            }
+            save_checkpoint(
+                out_dir / f"model_fold{fold}_epoch{epoch:02d}.pkl",
+                model,
+                config,
+                args.config,
+                metadata(epoch),
+                training_state=tstate,
+            )
         history_path.write_text(
             json.dumps(
                 {
@@ -716,10 +1054,47 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["pt", "selector"],
         help="ordering of the 'rest' selector [pt]",
     )
+    g.add_argument(
+        "--precision",
+        choices=["fp32", "bf16", "fp16"],
+        help="mixed-precision mode on CUDA: fp32 (default, off), bf16, or fp16 (with GradScaler)",
+    )
+    g.add_argument(
+        "--cuda-graph-max-bs",
+        type=int,
+        help=f"capture CUDA Graph for CUDA training epochs with batch_size <= this value; 0 disables [{RECIPE_DEFAULTS['cuda_graph_max_bs']}]",
+    )
+    g.add_argument(
+        "--average",
+        choices=["swa", "ema"],
+        help="weight averaging over an epoch window: swa (epoch mean) or ema (per-step EMA) [off]",
+    )
+    g.add_argument(
+        "--average-start",
+        type=int,
+        help="first 0-based epoch of the weight-averaging window [0]",
+    )
+    g.add_argument(
+        "--average-end",
+        type=int,
+        help="last 0-based epoch of the weight-averaging window, after which averaged weights replace live weights [epochs - 1]",
+    )
+    g.add_argument(
+        "--ema-decay",
+        type=float,
+        help=f"per-step decay factor for --average ema [{RECIPE_DEFAULTS['ema_decay']}]",
+    )
     p.add_argument(
         "--save-every-epoch",
         action="store_true",
-        help="also save model_fold{k}_epoch{e}.pkl after every epoch",
+        help="also save model_fold{k}_epoch{e}.pkl (with optimizer/scheduler state for --resume) after every epoch",
+    )
+    p.add_argument(
+        "--resume",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="resume from a saved epoch checkpoint (path, or omit path to auto-pick latest model_fold{k}_epoch*.pkl in --output-dir)",
     )
     p.add_argument(
         "--device",
@@ -796,6 +1171,30 @@ def _check_recipe(r: dict) -> None:
             is_masked_classes,
             "a mapping flag name -> non-empty list of distinct class names",
         ),
+        "precision": (
+            lambda x: x in ("", "bf16", "fp16"),
+            "'', 'fp32', 'bf16', or 'fp16'",
+        ),
+        "cuda_graph_max_bs": (
+            lambda x: is_int(x) and x >= 0,
+            "an integer >= 0",
+        ),
+        "average": (
+            lambda x: x is None or (isinstance(x, str) and x.lower() in ("swa", "ema")),
+            "None, 'swa', or 'ema'",
+        ),
+        "average_start": (
+            lambda x: x is None or (is_int(x) and x >= 0),
+            "an integer >= 0",
+        ),
+        "average_end": (
+            lambda x: x is None or (is_int(x) and x >= 0),
+            "an integer >= 0",
+        ),
+        "ema_decay": (
+            lambda x: is_num(x) and 0 < x < 1,
+            "a number in (0, 1)",
+        ),
     }
     for key, (ok, what) in rules.items():
         if key in r and not ok(r[key]):
@@ -819,6 +1218,9 @@ def resolve_recipe(args, config: dict, spec: NetworkSpec | None = None):
         if getattr(args, key) is None:
             setattr(args, key, section.get(key, default))
     args.finetune_layers = parse_finetune_layers(args.finetune_layers)
+    args.precision = _normalize_precision(args.precision)
+    if args.average is not None:
+        args.average = str(args.average).lower()
     _check_recipe({k: getattr(args, k) for k in RECIPE_DEFAULTS})
     if spec is not None:
         check_masked_classes_config(args.masked_classes, spec)
