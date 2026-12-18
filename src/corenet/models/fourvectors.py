@@ -77,7 +77,7 @@ def diObjectMass(v1PxPyPzE, v2PxPyPzE):
 
 def NonLU(x):
     """The network non-linearity: SiLU, x * sigmoid(x) (https://arxiv.org/abs/1702.03118)."""
-    return x * torch.sigmoid(x)
+    return F.silu(x)
 
 
 __all__ = ["NonLU", "PtEtaPhiM", "PxPyPzE", "addFourVectors", "diObjectMass"]

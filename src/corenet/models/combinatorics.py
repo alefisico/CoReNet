@@ -360,7 +360,7 @@ class ResNetBlock(nn.Module):
             xx = NonLU(xx).view(bs, d, 2, P2 // 2).mean(dim=2)
             return (xx, xx0) if self.xx0Update else xx
         if self.xx0Update:
-            xx0 = xx.clone()
+            xx0 = xx
             xx = NonLU(xx)
             return xx, xx0
         return NonLU(xx)

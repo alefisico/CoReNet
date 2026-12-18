@@ -284,7 +284,7 @@ def _reset_optimizer(model: torch.nn.Module, lr: float, milestones, gamma: float
     learning rate ``lr`` and a new MultiStepLR whose milestones count from the reset."""
     params = [p for p in model.parameters() if p.requires_grad]
     is_cuda = bool(params) and params[0].is_cuda
-    optimizer = torch.optim.Adam(params, lr=lr, capturable=is_cuda)
+    optimizer = torch.optim.Adam(params, lr=lr, capturable=is_cuda, fused=is_cuda)
     scheduler = torch.optim.lr_scheduler.MultiStepLR(
         optimizer, milestones=list(milestones), gamma=gamma
     )  # milestones counted from the reset, as a fresh stage would
@@ -510,7 +510,10 @@ def train_fold(
     model.initMeanStd()
 
     optimizer = torch.optim.Adam(
-        model.parameters(), lr=args.lr, capturable=(device.type == "cuda")
+        model.parameters(),
+        lr=args.lr,
+        capturable=(device.type == "cuda"),
+        fused=(device.type == "cuda"),
     )
     scheduler = torch.optim.lr_scheduler.MultiStepLR(
         optimizer, milestones=list(args.lr_milestones), gamma=args.lr_gamma

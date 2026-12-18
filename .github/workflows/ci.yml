@@ -53,6 +53,15 @@ jobs:
           pixi run corenet-export --checkpoint runs/ci_smoke_bbww/model_fold0.pkl --input examples/data/bbww_small.h5 \
             --output-dir runs/ci_smoke_bbww/export
 
+      - name: README walkthrough smoke test (ttH -> bb)
+        run: |
+          pixi run corenet-train --config examples/tth/tth.yaml --input examples/data/tth_small.h5 \
+            --fold 0 --exclude-folds 1 --epochs 1 --batch-size-init 256 --device cpu --output-dir runs/ci_smoke_tth
+          pixi run corenet-evaluate --checkpoint runs/ci_smoke_tth/model_fold0.pkl --input examples/data/tth_small.h5 \
+            --output runs/ci_smoke_tth/eval_fold0.h5
+          pixi run corenet-export --checkpoint runs/ci_smoke_tth/model_fold0.pkl --input examples/data/tth_small.h5 \
+            --output-dir runs/ci_smoke_tth/export
+
   package:
     name: Package Build Validation
     runs-on: ubuntu-latest

@@ -141,6 +141,7 @@ class GhostBatchNorm1d(nn.Module):
 
     def forward(self, x, mask=None):
         batch_size = x.shape[0]
+        F = self.features
         pixels = x.shape[2]
         pixel_groups = pixels // self.stride
 
@@ -152,46 +153,54 @@ class GhostBatchNorm1d(nn.Module):
             ):  # the buffer is in the state dict
                 self.ghost_batch_size.fill_(ghost_batch_size)
                 self._ghost_batch_size = ghost_batch_size
-            x = (
-                x.transpose(1, 2)
-                .contiguous()
-                .view(
-                    n_ghost,
-                    ghost_batch_size * pixel_groups,
-                    self.stride,
-                    self.features,
-                )
-            )
-            if mask is None:
-                gbm = x.mean(dim=1, keepdim=True)  # ghost-batch mean ...
-                gbs = (
-                    x.var(dim=1, keepdim=True) + self.eps
-                ).sqrt()  # ... and standard deviation
-            else:
-                # masked mean and std for each ghost batch
-                mask = mask.view(
-                    n_ghost,
-                    ghost_batch_size * pixel_groups,
-                    self.stride,
-                    1,
-                )
-                nUnmasked = (mask == 0).sum(dim=1, keepdim=True).float()
-                unmasked0 = (nUnmasked == self.zero).float()
-                unmasked1 = (nUnmasked == self.one).float()
-                denomMean = nUnmasked + unmasked0  # prevent divide by zero
-                denomVar = (
-                    nUnmasked + unmasked0 * self.two + unmasked1 - self.one
-                )  # ... with Bessel correction
-                gbm = x.masked_fill(mask, 0).sum(dim=1, keepdim=True) / denomMean
-                gbs = (
-                    ((x - gbm).masked_fill(mask, 0) ** 2).sum(dim=1, keepdim=True)
-                    / denomVar
-                    + self.eps
-                ).sqrt()
 
+            if self.stride == 1:
+                xv = x.view(n_ghost, ghost_batch_size, F, pixels)
+                reduce_dims = (1, 3)
+                if mask is not None:
+                    mv = mask.view(n_ghost, ghost_batch_size, 1, pixels)
+            else:
+                xv = x.view(n_ghost, ghost_batch_size, F, pixel_groups, self.stride)
+                reduce_dims = (1, 3)
+                if mask is not None:
+                    mv = mask.view(
+                        n_ghost, ghost_batch_size, 1, pixel_groups, self.stride
+                    )
+
+            if mask is None:
+                gbv, gbm = torch.var_mean(xv, dim=reduce_dims, keepdim=True)
+            else:
+                nUnmasked = (~mv).sum(dim=reduce_dims, keepdim=True).float()
+                denomMean = nUnmasked.clamp(min=1.0)
+                denomVar = (nUnmasked - 1.0).clamp(min=1.0)
+                gbm = (
+                    xv.masked_fill(mv, 0).sum(dim=reduce_dims, keepdim=True) / denomMean
+                )
+                gbv = ((xv - gbm).masked_fill(mv, 0) ** 2).sum(
+                    dim=reduce_dims, keepdim=True
+                ) / denomVar
+
+            gbv_eps = gbv + self.eps
             if self.runningStats:  # running mean and standard deviation
-                bm = gbm.detach().mean(dim=0, keepdim=True)
-                bs = gbs.detach().mean(dim=0, keepdim=True)
+                if self.stride == 1:
+                    bm = gbm.detach().mean(dim=0).view(1, 1, 1, F)
+                    bs = gbv_eps.sqrt().detach().mean(dim=0).view(1, 1, 1, F)
+                else:
+                    bm = (
+                        gbm.detach()
+                        .mean(dim=0)
+                        .view(F, self.stride)
+                        .transpose(0, 1)
+                        .view(1, 1, self.stride, F)
+                    )
+                    bs = (
+                        gbv_eps.sqrt()
+                        .detach()
+                        .mean(dim=0)
+                        .view(F, self.stride)
+                        .transpose(0, 1)
+                        .view(1, 1, self.stride, F)
+                    )
                 if self.initialized:
                     eta = self._eta_float
                     self.m.mul_(eta).add_(bm, alpha=1.0 - eta)
@@ -202,28 +211,47 @@ class GhostBatchNorm1d(nn.Module):
                     self.initialized = True
 
             if self._n_ghost > 0:
-                x = x - gbm
-                x = x / gbs
+                x = ((xv - gbm) * torch.rsqrt(gbv_eps)).view(batch_size, F, pixels)
+            elif self.stride == 1:
+                x = ((xv - self.m.view(1, 1, F, 1)) / self.s.view(1, 1, F, 1)).view(
+                    batch_size, F, pixels
+                )
             else:
-                x = x.view(batch_size, pixel_groups, self.stride, self.features)
-                x = x - self.m
-                x = x / self.s
+                m = (
+                    self.m.view(self.stride, F)
+                    .transpose(0, 1)
+                    .view(1, 1, F, 1, self.stride)
+                )
+                s = (
+                    self.s.view(self.stride, F)
+                    .transpose(0, 1)
+                    .view(1, 1, F, 1, self.stride)
+                )
+                x = ((xv - m) / s).view(batch_size, F, pixels)
         else:
             # running (or frozen) statistics
-            x = x.transpose(1, 2).view(
-                batch_size, pixel_groups, self.stride, self.features
-            )
-            x = x - self.m
-            x = x / self.s
+            if self.stride == 1:
+                x = (x - self.m.view(1, F, 1)) / self.s.view(1, F, 1)
+            else:
+                m = (
+                    self.m.view(self.stride, F)
+                    .transpose(0, 1)
+                    .view(1, F, 1, self.stride)
+                )
+                s = (
+                    self.s.view(self.stride, F)
+                    .transpose(0, 1)
+                    .view(1, F, 1, self.stride)
+                )
+                x = ((x.view(batch_size, F, pixel_groups, self.stride) - m) / s).view(
+                    batch_size, F, pixels
+                )
 
         if self.conv:
-            x = x.view(batch_size, pixels, self.features).transpose(1, 2).contiguous()
-            x = self.conv(x)
-        else:
-            x = x * self.gamma
-            if self.bias is not None:
-                x = x + self.bias
-            x = x.view(batch_size, pixels, self.features).transpose(1, 2).contiguous()
+            return self.conv(x)
+        x = x * self.gamma.view(1, F, 1)
+        if self.bias is not None:
+            x = x + self.bias.view(1, F, 1)
         return x
 
 
@@ -463,7 +491,7 @@ class MinimalAttention(nn.Module):
         if q_mask is not None:
             q = q.masked_fill(q_mask, 0)
         q = q0 + q  # residual
-        q0 = q.clone()
+        q0 = q
         q = NonLU(q)
         return q, q0, v_weights
 
