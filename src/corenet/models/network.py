@@ -338,6 +338,12 @@ class CoReNet(nn.Module):
                     device=device,
                 )
         self.edge_nodes = {**self.attention_nodes, **self.merge_nodes}
+        for key, (q, _k) in self.merge_nodes.items():
+            self.register_buffer(
+                f"merge_arange_{key.replace('>', '_')}",
+                torch.arange(len(self._candidates(q)), dtype=torch.long),
+                persistent=False,
+            )
         # ``context``: for every first-level candidate, the context objects that are its own constituents (it
         # must not attend to them); fixed by the decay structure and the configured slot counts
         self._context_same_buffer: dict[str, str] = {}
@@ -348,6 +354,21 @@ class CoReNet(nn.Module):
                     name, self._context_same(h, hs.context), persistent=False
                 )
                 self._context_same_buffer[h] = name
+                S = (
+                    sum(self.leaves[r].n for r in self._context_leaves(h, hs.context))
+                    + self.leaves[hs.context].n
+                )
+                self.register_buffer(
+                    f"context_eye_{h}",
+                    (torch.eye(S) > 0).unsqueeze(0),
+                    persistent=False,
+                )
+        self._kin_chans = {r: self._kinematic_channels(r) for r in self.leaf_order}
+        self._extra_names = {r: self._extras(r) for r in self.leaf_order}
+        self._extra_chans = {
+            r: [self.spec.features_of(r).index(f) for f in self._extra_names[r]]
+            for r in self.leaf_order
+        }
 
         # ---- relations
         self.relation_embed = nn.ModuleDict()
@@ -540,15 +561,14 @@ class CoReNet(nn.Module):
         for r in self.leaf_order:
             if r not in inputs:
                 continue
-            x = inputs[r].clone()
-            chans = self._kinematic_channels(r)
+            x = inputs[r]
+            chans = self._kin_chans[r]
             S = x.shape[2]
             kin = torch.zeros(n, 4, S, dtype=x.dtype, device=x.device)
             for i, c in enumerate(chans):
                 if c is not None:
                     kin[:, i] = x[:, c]
-            feats = self.spec.features_of(r)
-            extras = [feats.index(f) for f in self._extras(r)]
+            extras = self._extra_chans[r]
             # slices, not a list index: a list index is copied from the host at every call
             leaf_extra[r] = (
                 torch.cat([x[:, i : i + 1] for i in extras], 1) if extras else None
@@ -591,11 +611,23 @@ class CoReNet(nn.Module):
             "event": a,
             "hyp": {},
         }
+        leaf_kinP = {r: PxPyPzE(k) for r, k in leaf_kin.items()}
+        leaf_log = {r: log_kinematics(k) for r, k in leaf_kin.items()}
         # node kinematics are shared across hypotheses (a reused node is one node)
         kin, kinP, present = {}, {}, {}
         for h, T in self.tables.items():
             out["hyp"][h] = self._prepare_hypothesis(
-                h, T, leaf_kin, leaf_extra, leaf_present, leaf_flag, kin, kinP, present
+                h,
+                T,
+                leaf_kin,
+                leaf_kinP,
+                leaf_log,
+                leaf_extra,
+                leaf_present,
+                leaf_flag,
+                kin,
+                kinP,
+                present,
             )
         out["kin"], out["kinP"], out["present"] = kin, kinP, present
         # a node reused by several hypotheses is embedded once; its dphi reference is the parent in the
@@ -613,7 +645,7 @@ class CoReNet(nn.Module):
         # attention biases and masks
         def vec(name):
             if name in self.leaves:
-                return leaf_kin[name], None, leaf_present[name]
+                return leaf_kin[name], leaf_kinP[name], leaf_present[name]
             c = self.canonical[name]
             return kin[c], kinP[c], present[c]
 
@@ -635,7 +667,18 @@ class CoReNet(nn.Module):
         return out
 
     def _prepare_hypothesis(
-        self, h, T, leaf_kin, leaf_extra, leaf_present, leaf_flag, kin, kinP, present
+        self,
+        h,
+        T,
+        leaf_kin,
+        leaf_kinP,
+        leaf_log,
+        leaf_extra,
+        leaf_present,
+        leaf_flag,
+        kin,
+        kinP,
+        present,
     ):
         # kin / kinP / present are shared across hypotheses: a reused node is computed once
         for node in self.levels[h]:
@@ -647,7 +690,7 @@ class CoReNet(nn.Module):
                 idx = self._pairing_index(h, node, j)
                 if c in self.leaves:
                     vecs.append(leaf_kin[c][:, :, idx])
-                    vecsP.append(None)
+                    vecsP.append(leaf_kinP[c][:, :, idx])
                     p = leaf_present[c][:, idx]
                 else:
                     vecs.append(kin[c][:, :, idx])
@@ -662,7 +705,7 @@ class CoReNet(nn.Module):
             kin[node], kinP[node], present[node] = v, vP, pres
 
         # log features
-        lf = {c: log_kinematics(k) for c, k in leaf_kin.items()}
+        lf = leaf_log
         nf = {node: log_kinematics(kin[node]) for node in self.levels[h]}
         # per-slot child features of every composite node, one (n,F_j,P) tensor per child (children may
         # have different widths: a lepton carries isE/isM, MET nothing), and each node's own embedding input
@@ -711,6 +754,7 @@ class CoReNet(nn.Module):
                 T,
                 hs.context,
                 leaf_kin,
+                leaf_kinP,
                 leaf_extra,
                 leaf_present,
                 leaf_flag,
@@ -720,7 +764,17 @@ class CoReNet(nn.Module):
         return prep
 
     def _prepare_context(
-        self, h, T, crole, leaf_kin, leaf_extra, leaf_present, leaf_flag, kin, kinP
+        self,
+        h,
+        T,
+        crole,
+        leaf_kin,
+        leaf_kinP,
+        leaf_extra,
+        leaf_present,
+        leaf_flag,
+        kin,
+        kinP,
     ):
         """Objects = this hypothesis' leaves (jet roles, lepton, MET; flag 2) + the context role (its own flag); pair
         matrices object-object (flag 0) and first-level-candidate-object (flag 1), with masks.
@@ -745,11 +799,11 @@ class CoReNet(nn.Module):
         o = torch.cat([torch.cat(parts, 2), torch.cat(flags, 2)], 1)  # (n,5,S)
         mask = o[:, 4, :] == -1
         S = o.shape[2]
-        oP = PxPyPzE(o)
+        oP = torch.cat([leaf_kinP[r] for r in leaf_roles] + [leaf_kinP[crole]], dim=2)
         oo = matrixMdPhi(o, o, v1PxPyPzE=oP, v2PxPyPzE=oP)
         oo = torch.cat([oo, torch.zeros_like(oo[:, 0:1])], 1)
         # float identity cast to bool (same mask; ONNX Runtime has no bool EyeLike kernel)
-        eye = (torch.eye(S, device=o.device) > 0).unsqueeze(0)
+        eye = getattr(self, f"context_eye_{h}")
         mask_oo = mask.unsqueeze(1) | mask.unsqueeze(2) | eye
         d = kin[first]
         do = matrixMdPhi(d, o, v1PxPyPzE=kinP[first], v2PxPyPzE=oP)
@@ -838,7 +892,7 @@ class CoReNet(nn.Module):
                 for role, js in self._leaf_groups(nt).items():
                     feats, pres = self._grouped_slots(hp, node, js)
                     x = self.leaf_embed[role](feats, add=a)
-                    x0 = x.clone()
+                    x0 = x
                     x = NonLU(x)
                     keep = pres.unsqueeze(1).to(x.dtype)
                     x, x0 = x * keep, x0 * keep
@@ -853,7 +907,7 @@ class CoReNet(nn.Module):
                 x = torch.stack(cols, dim=3).reshape(n, self.d, nt.n * k)
                 x0 = torch.stack(cols0, dim=3).reshape(n, self.d, nt.n * k)
                 xx = self.node_embed[node](prep["embed_in"][node])
-                xx0 = xx.clone()
+                xx0 = xx
                 xx = NonLU(xx)
                 if node in self.tops:
                     xx = self.resnet[node](x, xx, x0, xx0)
@@ -932,13 +986,12 @@ class CoReNet(nn.Module):
         has = partner >= 0
         j = partner.clamp(min=0)
         kj = kpix[:, :, j]  # (n,d,Pq) partner pixels
+        arange = getattr(self, f"merge_arange_{key.replace('>', '_')}")
         # (n,d,Pq) pair embedding (i, j)
-        pair = qv[:, :, torch.arange(q.shape[2], device=q.device), j]
+        pair = qv[:, :, arange, j]
         x = torch.stack([q, kj, pair], dim=3).reshape(n, self.d, 3 * q.shape[2])
         delta = self.merge[key](x)  # (n,d,Pq)
-        valid = has.view(1, 1, -1) & ~mask[
-            :, torch.arange(q.shape[2], device=q.device), j
-        ].unsqueeze(1)
+        valid = has.view(1, 1, -1) & ~mask[:, arange, j].unsqueeze(1)
         delta = NonLU(delta) * valid.to(delta.dtype)
         q0 = q0 + delta
         return NonLU(q0), q0
@@ -955,7 +1008,7 @@ class CoReNet(nn.Module):
         MdPhi = C.pair(MdPhi, mask_MdPhi)
         oo = MdPhi[:, :, : S * S].view(-1, self.d, S, S)
         do = MdPhi[:, :, S * S :].view(-1, self.d, P, S)
-        o0 = o.clone()
+        o0 = o
         o = NonLU(o)
         oo = NonLU(oo)
         do = NonLU(do)
