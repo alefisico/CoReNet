@@ -444,7 +444,12 @@ def parse_config(cfg: dict) -> NetworkSpec:
     if isinstance(min_jets, dict):
         parsed_min_jets: dict[str, int] = {}
         for k, v in min_jets.items():
-            if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            if (
+                not isinstance(k, str)
+                or isinstance(v, bool)
+                or not isinstance(v, int)
+                or v < 0
+            ):
                 raise ConfigError(
                     f"min_jets mapping entries must be str -> int >= 0, got {k!r}: {v!r}"
                 )

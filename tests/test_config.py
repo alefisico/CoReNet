@@ -298,7 +298,12 @@ def test_min_jets_prepare_transform():
         "b": torch.cat([torch.full((n, 4, 4), 50.0), torch.ones(n, 1, 4)], dim=1),
         "other": torch.cat([torch.full((n, 4, 8), 30.0), torch.ones(n, 1, 8)], dim=1),
         "event": torch.tensor(
-            [[4.0, 1.0, 0.0, 2.5], [5.0, 2.0, 1.0, -1.0], [6.0, 3.0, 2.0, 0.0], [7.0, 4.0, 3.0, 1.5]]
+            [
+                [4.0, 1.0, 0.0, 2.5],
+                [5.0, 2.0, 1.0, -1.0],
+                [6.0, 3.0, 2.0, 0.0],
+                [7.0, 4.0, 3.0, 1.5],
+            ]
         ),
     }
     prep = model._prepare(inputs)
